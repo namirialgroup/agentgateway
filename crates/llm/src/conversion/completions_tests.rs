@@ -25,6 +25,46 @@ mod context_overflow {
 	}
 
 	#[test]
+	fn bedrock_message_shape_translates_instead_of_failing() {
+		for (raw, status, error_type, message) in [
+			(
+				json!({"message": "The provided request is not valid"}),
+				StatusCode::BAD_REQUEST,
+				"invalid_request_error",
+				"The provided request is not valid".to_string(),
+			),
+			(
+				json!({"Message": "Bedrock is unable to process your request."}),
+				StatusCode::SERVICE_UNAVAILABLE,
+				"api_error",
+				"Bedrock is unable to process your request.".to_string(),
+			),
+			(
+				json!({"message": OVERFLOW}),
+				StatusCode::BAD_REQUEST,
+				"invalid_request_error",
+				format!("capability_rejected: prompt_too_long {OVERFLOW}"),
+			),
+		] {
+			let bytes = Bytes::from(serde_json::to_vec(&raw).unwrap());
+			let translated = super::super::from_messages::translate_error(&bytes, status).unwrap();
+			let translated: Value = serde_json::from_slice(&translated).unwrap();
+			assert_eq!(
+				translated,
+				json!({"type": "error", "error": {"type": error_type, "message": message}}),
+				"raw={raw}"
+			);
+		}
+		assert!(
+			super::super::from_messages::translate_error(
+				&Bytes::from_static(b"<html>"),
+				StatusCode::BAD_GATEWAY
+			)
+			.is_err()
+		);
+	}
+
+	#[test]
 	fn structured_code_enables_compaction_without_matching_message_text() {
 		check(
 			json!({"type": "invalid_request", "code": "context_length_exceeded", "message": "input rejected"}),
