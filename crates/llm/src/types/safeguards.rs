@@ -37,6 +37,7 @@ pub const TRANSCRIPT_CHAR_BUDGET: usize = 24_000;
 pub const TRANSCRIPT_LINE_CHAR_LIMIT: usize = 2_000;
 pub const TOOL_RESULT_CHAR_LIMIT: usize = 500;
 const TRUNCATION_MARKER: &str = " [truncated]";
+const MIDDLE_TRUNCATION_MARKER: &str = " [middle truncated] ";
 const OMISSION_MARKER: &str = r#"{"meta":"earlier turns omitted"}"#;
 /// Transcript key for client-injected context on user turns (see `text_lines`).
 pub const CLIENT_CONTEXT_KEY: &str = "client_context";
@@ -1122,8 +1123,10 @@ pub fn desktop_context_shape(context: &Value, system_text: &str) -> String {
 
 /// Render the conversation to budgeted JSON lines. The opening message keeps
 /// its newest lines within half the budget (Claude Code puts the user's request
-/// after its reminders, so it is cut from the start); later turns keep the
-/// newest lines that fit, with a marker where lines were dropped.
+/// after its reminders, so it is cut from the start). Later turns reserve a
+/// quarter of the remaining budget for the newest tool results and half for
+/// the newest of the user's own text lines, then fill with the newest others.
+/// Original order is preserved and a marker stands wherever lines were dropped.
 pub fn render_transcript(messages: &Value) -> (Vec<String>, bool) {
 	let Some(messages) = messages.as_array() else {
 		return (Vec::new(), false);
@@ -1141,7 +1144,7 @@ pub fn render_transcript(messages: &Value) -> (Vec<String>, bool) {
 		.saturating_sub(OMISSION_MARKER.len() + 1);
 	let mut out = kept_opening;
 	out.push(OMISSION_MARKER.to_string());
-	out.extend(newest_lines_within(&later, budget_for_later));
+	out.extend(later_lines_within(&later, budget_for_later));
 	(out, true)
 }
 
@@ -1160,6 +1163,89 @@ fn newest_lines_within(lines: &[String], budget: usize) -> Vec<String> {
 		kept += 1;
 	}
 	lines[lines.len() - kept..].to_vec()
+}
+
+/// Select later-turn lines within `budget`: first the newest tool results
+/// within a quarter of it (recent tool output is the evidence for injection
+/// checks, so long user lines must not crowd it out), then the newest user
+/// request lines within half of it (each reserved line is charged one omission
+/// marker, the most a kept line can add), then the newest remaining lines.
+/// Kept lines stay in their original order; a marker replaces each run of
+/// dropped lines (the run at the start is covered by the marker that follows
+/// the opening message).
+fn later_lines_within(lines: &[String], budget: usize) -> Vec<String> {
+	let mut keep = vec![false; lines.len()];
+	let mut used = 0usize;
+	reserve_newest(lines, &mut keep, &mut used, budget / 4, is_tool_result_line);
+	reserve_newest(
+		lines,
+		&mut keep,
+		&mut used,
+		budget / 2,
+		is_user_request_line,
+	);
+	for (index, line) in lines.iter().enumerate().rev() {
+		if keep[index] {
+			continue;
+		}
+		let cost = line.len() + 1;
+		if used + cost > budget {
+			break;
+		}
+		used += cost;
+		keep[index] = true;
+	}
+	let mut out = Vec::new();
+	let mut previous_kept = true;
+	for (index, line) in lines.iter().enumerate() {
+		if keep[index] {
+			if !previous_kept && !out.is_empty() {
+				out.push(OMISSION_MARKER.to_string());
+			}
+			out.push(line.clone());
+		}
+		previous_kept = keep[index];
+	}
+	out
+}
+
+/// Keep the newest `wanted` lines, each charged one omission marker, until the
+/// next one would take this pass past `share`.
+fn reserve_newest(
+	lines: &[String],
+	keep: &mut [bool],
+	used: &mut usize,
+	share: usize,
+	wanted: fn(&str) -> bool,
+) {
+	let marker_cost = OMISSION_MARKER.len() + 1;
+	let mut spent = 0usize;
+	for (index, line) in lines.iter().enumerate().rev() {
+		if !wanted(line) {
+			continue;
+		}
+		let cost = line.len() + 1 + marker_cost;
+		if spent + cost > share {
+			break;
+		}
+		spent += cost;
+		*used += cost;
+		keep[index] = true;
+	}
+}
+
+fn is_tool_result_line(line: &str) -> bool {
+	line.starts_with(r#"{"tool_result":"#)
+}
+
+/// A rendered `{"user": "..."}` text line: the user's own words. Client
+/// reminders render as `client_context` (see `text_lines`), tool results as
+/// `tool_result`, so neither matches.
+fn is_user_request_line(line: &str) -> bool {
+	let Ok(Value::Object(map)) = serde_json::from_str::<Value>(line) else {
+		return false;
+	};
+	map.len() == 1 && map.get("user").is_some_and(Value::is_string)
 }
 
 fn transcript_lines(message: &Value) -> Vec<String> {
@@ -1244,10 +1330,15 @@ fn queued_user_message(body: &str) -> Option<&str> {
 	(!words.is_empty()).then_some(words)
 }
 
+/// One `{key: text}` line. A long `user` line keeps its head and its tail
+/// (the actual request often follows a long paste); other keys keep the head.
 fn role_line(key: &str, text: &str) -> String {
-	prompt_json(&serde_json::json!({
-		key: clipped(text, TRANSCRIPT_LINE_CHAR_LIMIT)
-	}))
+	let text = if key == "user" {
+		clipped_middle(text, TRANSCRIPT_LINE_CHAR_LIMIT)
+	} else {
+		clipped(text, TRANSCRIPT_LINE_CHAR_LIMIT)
+	};
+	prompt_json(&serde_json::json!({ key: text }))
 }
 
 fn block_lines(role: &str, block: &Value) -> Vec<String> {
@@ -1291,6 +1382,28 @@ fn block_line(fields: &serde_json::Map<String, Value>) -> Option<String> {
 		// part of what the user said or the agent did.
 		_ => None,
 	}
+}
+
+/// Keep `limit` bytes split between head and tail (on char boundaries), with
+/// the middle marker between them; unchanged when it already fits.
+pub fn clipped_middle(text: &str, limit: usize) -> String {
+	if text.len() <= limit {
+		return text.to_string();
+	}
+	let mut head_end = limit / 2;
+	while head_end > 0 && !text.is_char_boundary(head_end) {
+		head_end -= 1;
+	}
+	let mut tail_start = text.len() - (limit - head_end);
+	while tail_start < text.len() && !text.is_char_boundary(tail_start) {
+		tail_start += 1;
+	}
+	format!(
+		"{}{}{}",
+		&text[..head_end],
+		MIDDLE_TRUNCATION_MARKER,
+		&text[tail_start..]
+	)
 }
 
 fn clipped_input(input: &Value) -> Value {
