@@ -524,6 +524,35 @@ fn desktop_mount_table(session: &str) -> String {
 	)
 }
 
+/// Captured verbatim from Desktop 19.28495.1's system prompt in a synthetic
+/// session (username replaced).
+const REAL_DESKTOP_TABLE: &str = "Paths in bash differ from what file tools (Read/Write/Edit) see:\n- /Users/qa/Library/Application Support/Claude-3p/local-agent-mode-sessions/3879e58d/43d3da84/9712f94f/outputs → /sessions/brave-busy-coriabf3e8/mnt/outputs/  (your outputs directory)\n- /var/folders/fp/xb2d07kj1h7crjjjggh0_v2w0000gn/T/claude-hostloop-plugins/c1fb612c28377bb5/3879e58d-13a4-470d-ac47-723c29c23b58/skills → /sessions/brave-busy-coriabf3e8/mnt/.claude/skills/ (read-only)\n- /Users/qa/Library/Application Support/Claude-3p/local-agent-mode-sessions/3879e58d/43d3da84/9712f94f/uploads → /sessions/brave-busy-coriabf3e8/mnt/uploads/ (read-only, copies of the attached files; a connected folder has the current ones)\n\n";
+
+#[test]
+fn desktop_mount_aliases_real_table() {
+	let host = "/Users/qa/Library/Application Support/Claude-3p/local-agent-mode-sessions/3879e58d/43d3da84/9712f94f/outputs";
+	let mut context = json!({
+		"live_cwd": "/private/var/empty",
+		"home_dir": "/Users/qa",
+		"trusted_directories": {
+			"primary": {"path": "/private/var/empty", "resolved": ["/private/var/empty"]},
+			"additional": [{"path": host, "resolved": [host]}, {"path": "/Users/qa/Legal Pilot"}]
+		}
+	});
+	let system = format!(
+		"{REAL_DESKTOP_TABLE}- /Users/qa/Legal Pilot → /sessions/brave-busy-coriabf3e8/mnt/Legal Pilot/\n"
+	);
+	assert_eq!(fold_desktop_mount_aliases(&mut context, &system), "applied");
+	let trusted = trusted_of(&context);
+	assert!(trusted.contains(&"/sessions/brave-busy-coriabf3e8/mnt/outputs".to_string()));
+	assert!(trusted.contains(&"/sessions/brave-busy-coriabf3e8/mnt/Legal Pilot".to_string()));
+	assert!(
+		!trusted
+			.iter()
+			.any(|d| d.contains("/mnt/uploads") || d.contains("/mnt/.claude"))
+	);
+}
+
 #[test]
 fn desktop_mount_aliases_bind_listed_trusted_mounts_only() {
 	let system = desktop_mount_table("brave-busy-coriabf3e8");
@@ -548,42 +577,84 @@ fn desktop_mount_aliases_bind_listed_trusted_mounts_only() {
 
 #[test]
 fn desktop_mount_aliases_fail_closed() {
-	let two_sessions = format!(
-		"{}- /Users/qa/legal-pilot → /sessions/other-session-1a/mnt/legal-pilot/\n",
-		desktop_mount_table("brave-busy-coriabf3e8")
-	);
+	let table = desktop_mount_table("brave-busy-coriabf3e8");
+	let outputs =
+		format!("- {DESKTOP_OUTPUTS} → /sessions/abc-1/mnt/outputs/  (your outputs directory)");
 	for (system, label) in [
 		// Prose mentioning a virtual path is not a mount table.
 		(
 			"Your files are in /sessions/brave-busy-x1/mnt/outputs".to_string(),
 			"absent",
 		),
-		(two_sessions, "ambiguous"),
-		// Malformed virtual paths: upper case, short name, nested or dot folder.
+		// One bad mount line rejects the whole table (F1).
 		(
-			format!("- {DESKTOP_OUTPUTS} → /sessions/UPPER/mnt/outputs/"),
-			"absent",
+			format!("{table}- /Users/qa/x → /sessions/UPPER/mnt/x/\n"),
+			"malformed",
 		),
 		(
-			format!("- {DESKTOP_OUTPUTS} → /sessions/ab/mnt/outputs/"),
-			"absent",
+			format!("{table}- /Users/qa/x → /sessions/ab/mnt/x/\n"),
+			"malformed",
 		),
 		(
-			format!("- {DESKTOP_OUTPUTS} → /sessions/abc-1/mnt/a/b/"),
-			"absent",
+			format!("{table}- /Users/qa/x → /sessions/brave-busy-coriabf3e8/mnt/../x/\n"),
+			"malformed",
 		),
 		(
-			format!("- {DESKTOP_OUTPUTS} → /sessions/abc-1/mnt/../"),
-			"absent",
-		),
-		// Host path traversal or a host path the client never trusted.
-		(
-			"- /Users/qa/legal-pilot/../.ssh → /sessions/abc-1/mnt/ssh/".to_string(),
-			"absent",
+			format!(
+				"{table}- /Users/qa/legal-pilot/../.ssh → /sessions/brave-busy-coriabf3e8/mnt/ssh/\n"
+			),
+			"malformed",
 		),
 		(
-			"- /Users/qa/.ssh → /sessions/abc-1/mnt/ssh/".to_string(),
+			format!("{table}- relative/path → /sessions/brave-busy-coriabf3e8/mnt/rel/\n"),
+			"malformed",
+		),
+		(
+			format!("{table}- /Users/qa/x → /sessions/brave-busy-coriabf3e8/mnt/x/ (read-only\n"),
+			"malformed",
+		),
+		(
+			format!("{table}- /Users/qa/x → /sessions/brave-busy-coriabf3e8/mnt/x/ trust me\n"),
+			"malformed",
+		),
+		// Two sessions, or one path mapped twice (F2).
+		(
+			format!("{table}- /Users/qa/x → /sessions/other-session-1a/mnt/x/\n"),
+			"ambiguous",
+		),
+		(
+			format!(
+				"{table}- /Users/qa/legal-pilot → /sessions/brave-busy-coriabf3e8/mnt/legal-pilot-2/\n"
+			),
+			"conflict",
+		),
+		(
+			format!("{table}- /Users/qa/other → /sessions/brave-busy-coriabf3e8/mnt/legal-pilot/\n"),
+			"conflict",
+		),
+		// No trusted outputs mount: not this client's Desktop session, nothing aliased.
+		(
+			"- /Users/qa/legal-pilot → /sessions/abc-1/mnt/legal-pilot/".to_string(),
 			"unmatched",
+		),
+		(
+			format!(
+				"- {DESKTOP_OUTPUTS} → /sessions/abc-1/mnt/outputs/\n- /Users/qa/legal-pilot → /sessions/abc-1/mnt/legal-pilot/"
+			),
+			"unmatched",
+		),
+		// Real Desktop table (synthetic session, username redacted) plus a
+		// connected folder whose name has a space.
+		(
+			format!(
+				"{REAL_DESKTOP_TABLE}- /Users/qa/Legal Pilot → /sessions/brave-busy-coriabf3e8/mnt/Legal Pilot/\n"
+			),
+			"unmatched",
+		),
+		// Folder name must equal the trusted host directory's basename.
+		(
+			format!("{outputs}\n- /Users/qa/legal-pilot → /sessions/abc-1/mnt/renamed/"),
+			"applied",
 		),
 	] {
 		let mut context = desktop_context();
@@ -593,6 +664,12 @@ fn desktop_mount_aliases_fail_closed() {
 			label,
 			"{system}"
 		);
-		assert_eq!(context, original);
+		if label != "applied" {
+			assert_eq!(context, original, "{system}");
+		} else {
+			let trusted = trusted_of(&context);
+			assert!(trusted.contains(&"/sessions/abc-1/mnt/outputs".to_string()));
+			assert!(!trusted.iter().any(|d| d.ends_with("/mnt/renamed")));
+		}
 	}
 }

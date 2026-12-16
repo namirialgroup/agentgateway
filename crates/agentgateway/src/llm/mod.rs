@@ -2058,15 +2058,12 @@ impl AIProvider {
 							.join("\n"),
 						_ => String::new(),
 					};
-					let mounts_applied = safeguards::runtime()
-						.config
-						.desktop_mounts_applied(identity.as_deref());
-					let mut folded = plan.classifier_context.clone();
-					let desktop_mounts =
-						types::safeguards::fold_desktop_mount_aliases(&mut folded, &system_text);
-					if mounts_applied {
-						plan.classifier_context = folded;
-					}
+					let mounts = safeguards::fold_desktop_mounts_for(
+						&safeguards::runtime().config,
+						identity.as_deref(),
+						&mut plan.classifier_context,
+						&system_text,
+					);
 					plan.identity = identity;
 					let removed_field = types::safeguards::remove_safeguards(&mut req.rest);
 					let removed_beta = types::safeguards::strip_dangerous_tool_use_beta(&mut parts.headers);
@@ -2077,8 +2074,9 @@ impl AIProvider {
 						safeguards.removed_beta = removed_beta,
 						safeguards.transcript_lines = plan.transcript.len(),
 						safeguards.transcript_truncated = plan.transcript_truncated,
-						safeguards.desktop_mounts = desktop_mounts,
-						safeguards.desktop_mounts_applied = mounts_applied,
+						safeguards.desktop_mounts = mounts.result,
+						safeguards.desktop_mounts_eligible = mounts.eligible,
+						safeguards.desktop_mounts_applied = mounts.applied,
 						safeguards.trusted_dirs = plan.trusted_directories().len(),
 						"claude code safeguards handled locally for a non-native leg"
 					);

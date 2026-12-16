@@ -674,22 +674,23 @@ impl SafeguardsReviewPlan {
 /// system prompt lists the mapping, one mount per line:
 /// `- <host path> → /sessions/<name>/mnt/<folder>/ (annotation)`.
 ///
-/// For each listed mount whose host path is EXACTLY a directory the client
-/// already declared trusted, and which is not marked read-only, the virtual
-/// path is added as an alias of that directory. Nothing the client did not
-/// trust becomes trusted; conversation content is never read (only the
-/// system prompt); a table naming more than one session fails closed.
-/// Returns a static label for diagnostics.
+/// Both the table and the classifier context are client-supplied, so the
+/// table only ever renames a directory the client already trusts:
+/// - every mount line must parse, map one session, and map each host and each
+///   virtual path once; anything else fails closed for the whole table;
+/// - the session's outputs mount (`outputs`, "(your outputs directory)") must
+///   map a trusted host directory, or nothing is aliased;
+/// - a connected-folder mount (no annotation) is aliased only when its host
+///   path is exactly a trusted directory and its folder is that directory's
+///   basename; read-only, nested, hidden or unknown-annotation mounts never are.
+///
+/// Conversation content is never read. Returns a static label for diagnostics.
 pub fn fold_desktop_mount_aliases(context: &mut Value, system_text: &str) -> &'static str {
-	let mounts = desktop_mount_table(system_text);
-	if mounts.is_empty() {
-		return "absent";
-	}
-	let session = |virt: &str| virt.split('/').nth(2).map(str::to_string);
-	let first = session(&mounts[0].1);
-	if mounts.iter().any(|(_, virt, _)| session(virt) != first) {
-		return "ambiguous";
-	}
+	let mounts = match desktop_mount_table(system_text) {
+		Ok(mounts) if mounts.is_empty() => return "absent",
+		Ok(mounts) => mounts,
+		Err(label) => return label,
+	};
 	let Some(map) = context.as_object_mut() else {
 		return "no_context";
 	};
@@ -712,13 +713,22 @@ pub fn fold_desktop_mount_aliases(context: &mut Value, system_text: &str) -> &'s
 		_ => {},
 	}
 	let trimmed: Vec<&str> = trusted.iter().map(|d| d.trim_end_matches('/')).collect();
+	let is_trusted = |path: &str| trimmed.contains(&path);
+	let outputs_trusted = mounts
+		.iter()
+		.any(|m| m.kind == MountKind::Outputs && is_trusted(&m.host));
+	if !outputs_trusted {
+		return "unmatched";
+	}
 	let mut aliases: Vec<String> = Vec::new();
-	for (host, virt, read_only) in &mounts {
-		if *read_only || !trimmed.contains(&host.as_str()) {
-			continue;
-		}
-		if !trimmed.contains(&virt.as_str()) && !aliases.contains(virt) {
-			aliases.push(virt.clone());
+	for m in &mounts {
+		let aliasable = match m.kind {
+			MountKind::Outputs => true,
+			MountKind::Folder => m.host.rsplit('/').next() == Some(m.folder.as_str()),
+			MountKind::Other => false,
+		};
+		if aliasable && is_trusted(&m.host) && !is_trusted(&m.virt) {
+			aliases.push(m.virt.clone());
 		}
 	}
 	if aliases.is_empty() {
@@ -746,13 +756,31 @@ pub fn fold_desktop_mount_aliases(context: &mut Value, system_text: &str) -> &'s
 	"applied"
 }
 
-/// Parse Desktop's mount table into `(host, virtual, read_only)`, both paths
-/// without a trailing slash. Only well-formed lines count: an absolute host
-/// path without `..`, and a virtual path of exactly
-/// `/sessions/<name>/mnt/<folder>` (name: lowercase letters, digits, dashes;
-/// folder: one non-dot path component).
-fn desktop_mount_table(text: &str) -> Vec<(String, String, bool)> {
-	let mut out = Vec::new();
+#[derive(Debug, PartialEq, Eq)]
+enum MountKind {
+	/// `outputs`, annotated "(your outputs directory)".
+	Outputs,
+	/// One-component folder without annotation (a connected folder).
+	Folder,
+	/// Valid but never aliased: read-only, nested or hidden mounts.
+	Other,
+}
+
+#[derive(Debug)]
+struct Mount {
+	host: String,
+	virt: String,
+	folder: String,
+	kind: MountKind,
+}
+
+/// Parse Desktop's mount table. A mount line is any `- … → /sessions/…` line;
+/// every mount line must be well formed, all must name one session, and no
+/// host or virtual path may appear twice — otherwise the whole table is
+/// rejected (`malformed`, `ambiguous`, `conflict`).
+fn desktop_mount_table(text: &str) -> Result<Vec<Mount>, &'static str> {
+	let mut out: Vec<Mount> = Vec::new();
+	let mut session: Option<&str> = None;
 	for line in text.lines() {
 		let Some(rest) = line.trim_start().strip_prefix("- ") else {
 			continue;
@@ -760,34 +788,55 @@ fn desktop_mount_table(text: &str) -> Vec<(String, String, bool)> {
 		let Some((host, right)) = rest.split_once(" → ") else {
 			continue;
 		};
-		let host = host.trim().trim_end_matches('/');
-		let mut right = right.trim().splitn(2, char::is_whitespace);
-		let virt = right.next().unwrap_or_default().trim_end_matches('/');
-		let annotation = right.next().unwrap_or_default().trim();
-		if !host.starts_with('/') || host.split('/').any(|c| c == "..") {
+		let right = right.trim();
+		if !right.starts_with("/sessions/") {
 			continue;
 		}
+		let host = host.trim().trim_end_matches('/');
+		// The annotation is a trailing `(...)`; folder names may contain spaces.
+		let (virt, annotation) = match right.rfind('(') {
+			Some(at) if right.ends_with(')') => (right[..at].trim_end(), &right[at..]),
+			_ => (right, ""),
+		};
+		let virt = virt.trim_end_matches('/');
+		let clean = |path: &str| {
+			path.starts_with('/')
+				&& path[1..].split('/').all(|c| {
+					!c.is_empty() && c != "." && c != ".." && c.trim() == c && !c.contains(['(', ')'])
+				})
+		};
 		let parts: Vec<&str> = virt.split('/').collect();
-		let well_formed = parts.len() == 5
-			&& parts[0].is_empty()
-			&& parts[1] == "sessions"
+		let name_ok = parts.len() >= 5
 			&& (3..=80).contains(&parts[2].len())
 			&& parts[2]
 				.chars()
 				.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-			&& parts[3] == "mnt"
-			&& !parts[4].is_empty()
-			&& !parts[4].starts_with('.');
-		if !well_formed {
-			continue;
+			&& parts[3] == "mnt";
+		if !clean(host) || !clean(virt) || !name_ok {
+			return Err("malformed");
 		}
-		out.push((
-			host.to_string(),
-			virt.to_string(),
-			annotation.starts_with("(read-only"),
-		));
+		match session {
+			None => session = Some(parts[2]),
+			Some(name) if name != parts[2] => return Err("ambiguous"),
+			Some(_) => {},
+		}
+		if out.iter().any(|m| m.host == host || m.virt == virt) {
+			return Err("conflict");
+		}
+		let folder = parts[4..].join("/");
+		let kind = match (parts.len(), parts[4], annotation) {
+			(5, "outputs", "(your outputs directory)") => MountKind::Outputs,
+			(5, f, "") if !f.starts_with('.') && f != "outputs" => MountKind::Folder,
+			_ => MountKind::Other,
+		};
+		out.push(Mount {
+			host: host.to_string(),
+			virt: virt.to_string(),
+			folder,
+			kind,
+		});
 	}
-	out
+	Ok(out)
 }
 
 /// One `primary`/`additional` entry of the object-form `trusted_directories`:

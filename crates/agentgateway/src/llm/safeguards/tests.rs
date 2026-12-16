@@ -476,17 +476,71 @@ fn identity_allowlist_fails_closed() {
 fn desktop_mount_canary_is_opt_in_per_principal() {
 	let (none, _) = SafeguardsConfig::from_lookup(|_| None);
 	assert!(
-		!none.desktop_mounts_applied(Some("user-pilot")),
+		!none.desktop_mounts_eligible(Some("user-pilot")),
 		"default is shadow for everyone"
 	);
 	let (canary, _) = SafeguardsConfig::from_lookup(|name| {
 		(name == ENV_DESKTOP_MOUNT_IDENTITIES).then(|| "user-pilot, other".to_string())
 	});
-	assert!(canary.desktop_mounts_applied(Some("user-pilot")));
-	assert!(!canary.desktop_mounts_applied(Some("user-else")));
-	assert!(!canary.desktop_mounts_applied(None));
+	assert!(canary.desktop_mounts_eligible(Some("user-pilot")));
+	assert!(!canary.desktop_mounts_eligible(Some("user-else")));
+	assert!(!canary.desktop_mounts_eligible(None));
 	// The canary list never widens who is classified.
 	assert!(!canary.identity_allowed(Some("user-pilot")));
+}
+
+#[test]
+fn desktop_mount_fold_changes_context_for_canary_only() {
+	let outputs =
+		"/Users/qa/Library/Application Support/Claude-3p/local-agent-mode-sessions/a/b/s1/outputs";
+	let context = json!({
+		"permission_mode": "default",
+		"live_cwd": "/private/var/empty",
+		"trusted_directories": {"primary": {"path": "/private/var/empty"}, "additional": [{"path": outputs}]}
+	});
+	let system =
+		format!("- {outputs} → /sessions/brave-busy-c0ffee/mnt/outputs/  (your outputs directory)\n");
+	let (config, _) = SafeguardsConfig::from_lookup(|name| {
+		(name == ENV_DESKTOP_MOUNT_IDENTITIES).then(|| "user-pilot".to_string())
+	});
+	// Non-canary: context (and so every classifier state and verdict) unchanged.
+	for identity in [Some("user-else"), None] {
+		let mut ctx = context.clone();
+		let out = fold_desktop_mounts_for(&config, identity, &mut ctx, &system);
+		assert_eq!(
+			out,
+			DesktopMounts {
+				result: "applied",
+				eligible: false,
+				applied: false
+			}
+		);
+		assert_eq!(ctx, context);
+	}
+	// Canary with a mapping: applied.
+	let mut ctx = context.clone();
+	let out = fold_desktop_mounts_for(&config, Some("user-pilot"), &mut ctx, &system);
+	assert_eq!(
+		out,
+		DesktopMounts {
+			result: "applied",
+			eligible: true,
+			applied: true
+		}
+	);
+	assert_ne!(ctx, context);
+	// Canary without a usable table: eligible but not applied.
+	let mut ctx = context.clone();
+	let out = fold_desktop_mounts_for(&config, Some("user-pilot"), &mut ctx, "no table");
+	assert_eq!(
+		out,
+		DesktopMounts {
+			result: "absent",
+			eligible: true,
+			applied: false
+		}
+	);
+	assert_eq!(ctx, context);
 }
 
 /// C1: the identity is the `sub` of the *verified* JWT only (the `Claims`

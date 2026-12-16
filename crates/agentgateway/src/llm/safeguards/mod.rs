@@ -329,9 +329,9 @@ impl SafeguardsConfig {
 		listed(&self.identities, identity)
 	}
 
-	/// Whether Desktop mount aliases are applied (not just logged) for this
-	/// principal; same fail-closed matching as `identity_allowed`.
-	pub fn desktop_mounts_applied(&self, identity: Option<&str>) -> bool {
+	/// Whether this principal is in the Desktop mount canary (aliases may be
+	/// applied, not just logged); same fail-closed matching as `identity_allowed`.
+	pub fn desktop_mounts_eligible(&self, identity: Option<&str>) -> bool {
 		listed(&self.desktop_mount_identities, identity)
 	}
 
@@ -347,6 +347,38 @@ impl SafeguardsConfig {
 			timeout: self.timeout,
 			long_context: self.long_context,
 		})
+	}
+}
+
+/// Outcome of the Desktop mount fold for one request: `result` is the
+/// mapping label, `eligible` the canary membership, `applied` whether the
+/// request's classifier context was actually changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DesktopMounts {
+	pub result: &'static str,
+	pub eligible: bool,
+	pub applied: bool,
+}
+
+/// Fold Desktop's mount aliases into `context` for canary principals only;
+/// for everyone else the mapping is computed on a copy and only reported.
+pub fn fold_desktop_mounts_for(
+	config: &SafeguardsConfig,
+	identity: Option<&str>,
+	context: &mut Value,
+	system_text: &str,
+) -> DesktopMounts {
+	let eligible = config.desktop_mounts_eligible(identity);
+	let mut folded = context.clone();
+	let result = agent_llm::types::safeguards::fold_desktop_mount_aliases(&mut folded, system_text);
+	let applied = eligible && result == "applied";
+	if applied {
+		*context = folded;
+	}
+	DesktopMounts {
+		result,
+		eligible,
+		applied,
 	}
 }
 
