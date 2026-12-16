@@ -147,14 +147,33 @@ impl Answer {
 	}
 }
 
+/// Token usage exactly as the provider reported it. `None` means the field was
+/// absent (OpenAPI 0.2.0 marks both as required, so absence is a provider
+/// anomaly) — it is reported as `unknown`, never as zero.
 #[derive(Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Usage {
-	/// Billable.
+	/// Billable ("Number of billable input tokens", OpenAPI 0.2.0).
 	#[serde(default)]
-	pub input_tokens: u64,
-	/// Currently free of charge per the OpenAPI description; tracked anyway.
+	pub input_tokens: Option<u64>,
+	/// "Output tokens are currently free of charge" (OpenAPI 0.2.0); tracked anyway.
 	#[serde(default)]
-	pub output_tokens: u64,
+	pub output_tokens: Option<u64>,
+	/// Any other usage field the provider returns. None is documented (there
+	/// is no cached-token field); kept so the usage ledger can surface one
+	/// verbatim if it ever appears.
+	#[serde(flatten)]
+	pub other: BTreeMap<String, Value>,
+}
+
+impl Usage {
+	/// Counts for metrics/summaries, where an unreported count adds nothing.
+	pub fn input_or_zero(&self) -> u64 {
+		self.input_tokens.unwrap_or(0)
+	}
+
+	pub fn output_or_zero(&self) -> u64 {
+		self.output_tokens.unwrap_or(0)
+	}
 }
 
 #[derive(Deserialize, Clone, Debug, PartialEq)]
@@ -199,8 +218,8 @@ pub struct ModelVerification {
 	/// Versioned model the response reported — equals the expected pin.
 	pub resolved: String,
 	pub latency: Duration,
-	pub input_tokens: u64,
-	pub output_tokens: u64,
+	/// The probe's usage as reported (the probe is billable inference).
+	pub usage: Usage,
 }
 
 // ---------------------------------------------------------------------------
@@ -517,8 +536,7 @@ impl TypeSafeClient {
 			requested: self.config.model.clone(),
 			resolved: outcome.response.model,
 			latency: outcome.latency,
-			input_tokens: outcome.response.usage.input_tokens,
-			output_tokens: outcome.response.usage.output_tokens,
+			usage: outcome.response.usage,
 		})
 	}
 

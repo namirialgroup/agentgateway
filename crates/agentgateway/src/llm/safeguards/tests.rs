@@ -151,8 +151,9 @@ impl Classifier for MockClassifier {
 					model: self.model_name.clone(),
 					answers,
 					usage: Usage {
-						input_tokens: 42,
-						output_tokens: 7,
+						input_tokens: Some(42),
+						output_tokens: Some(7),
+						..Usage::default()
 					},
 				},
 				latency: Duration::from_millis(5),
@@ -178,8 +179,11 @@ impl Classifier for MockClassifier {
 			requested: self.model_name.clone(),
 			resolved,
 			latency: Duration::from_millis(3),
-			input_tokens: 96,
-			output_tokens: 4,
+			usage: Usage {
+				input_tokens: Some(96),
+				output_tokens: Some(4),
+				..Usage::default()
+			},
 		})
 	}
 }
@@ -390,6 +394,44 @@ fn config_parses_env_and_reports_misconfiguration() {
 		warnings.iter().any(|w| w.contains("model_pin_required")),
 		"alias without EXPECT_MODEL must warn: {warnings:?}"
 	);
+}
+
+#[test]
+fn config_parses_classifier_price_per_mtok() {
+	let with = |value: &str| {
+		SafeguardsConfig::from_lookup(|name| (name == ENV_PRICE_PER_MTOK).then(|| value.to_string()))
+	};
+	let (config, warnings) = SafeguardsConfig::from_lookup(|_| None);
+	assert_eq!(config.price_per_mtok_usd, DEFAULT_PRICE_PER_MTOK_USD);
+	assert_eq!(DEFAULT_PRICE_PER_MTOK_USD, 0.042);
+	assert!(warnings.is_empty());
+
+	let (config, warnings) = with(" 0.5 ");
+	assert_eq!(config.price_per_mtok_usd, 0.5);
+	assert!(warnings.is_empty());
+	let (config, _) = with("0");
+	assert_eq!(config.price_per_mtok_usd, 0.0);
+
+	for bad in ["-1", "abc", "NaN", "inf", "1e9", "0,042"] {
+		let (config, warnings) = with(bad);
+		assert_eq!(
+			config.price_per_mtok_usd, DEFAULT_PRICE_PER_MTOK_USD,
+			"{bad} keeps the default"
+		);
+		assert!(
+			warnings.iter().any(|w| w.contains(ENV_PRICE_PER_MTOK)),
+			"{bad} must warn: {warnings:?}"
+		);
+	}
+}
+
+#[test]
+fn classifier_cost_is_input_tokens_at_price_per_million() {
+	assert_eq!(classifier_cost_usd(0, DEFAULT_PRICE_PER_MTOK_USD), 0.0);
+	assert!((classifier_cost_usd(1_000_000, 0.042) - 0.042).abs() < 1e-12);
+	assert!((classifier_cost_usd(12_345, 0.042) - 0.000_518_49).abs() < 1e-12);
+	assert!((classifier_cost_usd(250_000, 2.0) - 0.5).abs() < 1e-12);
+	assert_eq!(classifier_cost_usd(999, 0.0), 0.0);
 }
 
 #[test]
@@ -1430,7 +1472,7 @@ fn system_one_request_wire_shape() {
 		Some("safe")
 	);
 	assert!(response.answers["extra"].noul().is_none());
-	assert_eq!(response.usage.input_tokens, 120);
+	assert_eq!(response.usage.input_tokens, Some(120));
 }
 
 // ---------------------------------------------------------------------------
@@ -1803,4 +1845,323 @@ fn model_mismatch_is_a_configuration_class_failure() {
 	};
 	assert_eq!(error.protocol_failure(), ProtocolFailure::Unsupported);
 	assert_eq!(error.label(), "model_mismatch");
+}
+
+// ---------------------------------------------------------------------------
+// Usage ledger event (`safeguards.usage`)
+// ---------------------------------------------------------------------------
+
+type UsageEvent = BTreeMap<String, String>;
+
+/// Captures the fields of every `safeguards.usage` event on this thread.
+#[derive(Clone, Default)]
+struct UsageCapture(Arc<Mutex<Vec<UsageEvent>>>);
+
+struct FieldVisitor<'a>(&'a mut UsageEvent);
+
+impl tracing::field::Visit for FieldVisitor<'_> {
+	fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+		self
+			.0
+			.insert(field.name().to_string(), format!("{value:?}"));
+	}
+
+	fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+		self.0.insert(field.name().to_string(), value.to_string());
+	}
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for UsageCapture {
+	fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+		if event.metadata().target() == USAGE_TARGET {
+			let mut fields = UsageEvent::new();
+			event.record(&mut FieldVisitor(&mut fields));
+			self.0.lock().expect("capture mutex").push(fields);
+		}
+	}
+}
+
+impl UsageCapture {
+	/// Thread-local subscriber; tokio tests run on one thread, so the guard
+	/// covers every await of the test body.
+	fn install() -> (Self, tracing::subscriber::DefaultGuard) {
+		use tracing_subscriber::layer::SubscriberExt;
+		let capture = Self::default();
+		let guard =
+			tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
+		(capture, guard)
+	}
+
+	fn events(&self) -> Vec<UsageEvent> {
+		self.0.lock().expect("capture mutex").clone()
+	}
+
+	fn single(&self) -> UsageEvent {
+		let events = self.events();
+		assert_eq!(events.len(), 1, "exactly one usage event: {events:?}");
+		events.into_iter().next().unwrap()
+	}
+}
+
+fn assert_fields(event: &UsageEvent, expected: &[(&str, &str)]) {
+	for (key, value) in expected {
+		assert_eq!(
+			event.get(*key).map(String::as_str),
+			Some(*value),
+			"field {key} in {event:?}"
+		);
+	}
+}
+
+#[tokio::test]
+async fn usage_event_ok_carries_reported_tokens_ids_and_estimate() {
+	let (capture, _sub) = UsageCapture::install();
+	let mock = Arc::new(MockClassifier::ok(MockClassifier::answers_all_low()));
+	let _guard = RuntimeGuard::install(pilot_config(Mode::Enforce), Some(mock));
+	evaluate(
+		&plan(work_context()),
+		&[bash_use("pnpm test")],
+		&ctx(Mode::Enforce, None),
+	)
+	.await;
+	let event = capture.single();
+	assert_fields(
+		&event,
+		&[
+			("usage_source", "SAFEGUARD_CLASSIFIER"),
+			("attribution", "user"),
+			("result", "ok"),
+			("outcome", "ok"),
+			("provider", "mock"),
+			("model", "mock-1.0"),
+			("resolved_model", "mock-1.0"),
+			("input_tokens", "42"),
+			("output_tokens", "7"),
+			("usage_other", ""),
+			("latency_ms", "5"),
+			(
+				"cost_usd_estimate",
+				&(42.0 * 0.042 / 1_000_000.0).to_string(),
+			),
+			("price_per_mtok_usd", "0.042"),
+			("pricing_basis", "estimate"),
+			("charge_status", "estimate"),
+			("trace_id", "0123456789abcdef0123456789abcdef"),
+			("tool_use_id", "toolu_1"),
+			("identity", "user-pilot"),
+		],
+	);
+}
+
+#[tokio::test]
+async fn usage_event_model_mismatch_is_still_ledgered() {
+	let (capture, _sub) = UsageCapture::install();
+	let moved =
+		Arc::new(MockClassifier::ok(MockClassifier::answers_all_low()).answering_as("mock-2.0"));
+	let _guard = RuntimeGuard::install(pilot_config(Mode::Enforce), Some(moved));
+	evaluate(
+		&plan(work_context()),
+		&[bash_use("pnpm test")],
+		&ctx(Mode::Enforce, None),
+	)
+	.await;
+	assert_fields(
+		&capture.single(),
+		&[
+			("result", "model_mismatch"),
+			("resolved_model", "mock-2.0"),
+			("input_tokens", "42"),
+			("charge_status", "estimate"),
+			("identity", "user-pilot"),
+		],
+	);
+}
+
+#[tokio::test]
+async fn usage_event_error_and_timeout_report_unknown_never_zero() {
+	for (error, result, outcome) in [
+		(TypeSafeError::Server(503), "error", "server_error"),
+		(
+			TypeSafeError::RateLimited { retry_after: None },
+			"error",
+			"rate_limited",
+		),
+		(
+			TypeSafeError::Transport("connect".to_string()),
+			"error",
+			"transport",
+		),
+		(
+			TypeSafeError::Timeout(Duration::from_secs(32)),
+			"timeout",
+			"timeout",
+		),
+	] {
+		let (capture, _sub) = UsageCapture::install();
+		let mock = Arc::new(MockClassifier::scripted(vec![Err(error)]));
+		let _guard = RuntimeGuard::install(pilot_config(Mode::Enforce), Some(mock));
+		evaluate(
+			&plan(work_context()),
+			&[bash_use("pnpm test")],
+			&ctx(Mode::Enforce, None),
+		)
+		.await;
+		assert_fields(
+			&capture.single(),
+			&[
+				("usage_source", "SAFEGUARD_CLASSIFIER"),
+				("attribution", "user"),
+				("result", result),
+				("outcome", outcome),
+				("resolved_model", "unknown"),
+				("input_tokens", "unknown"),
+				("output_tokens", "unknown"),
+				("latency_ms", "unknown"),
+				("cost_usd_estimate", "unknown"),
+				("charge_status", "unknown"),
+				("trace_id", "0123456789abcdef0123456789abcdef"),
+				("tool_use_id", "toolu_1"),
+				("identity", "user-pilot"),
+			],
+		);
+	}
+}
+
+#[tokio::test]
+async fn usage_event_verification_probe_is_infrastructure_without_identity() {
+	let (capture, _sub) = UsageCapture::install();
+	let mock = Arc::new(MockClassifier::ok(MockClassifier::answers_all_low()));
+	let _guard = RuntimeGuard::install_unverified(pilot_config(Mode::Enforce), Some(mock.clone()));
+	assert_eq!(verify_once(mock.as_ref()).await, Verification::Verified);
+	assert_fields(
+		&capture.single(),
+		&[
+			("usage_source", "SAFEGUARD_CLASSIFIER"),
+			("attribution", "infrastructure"),
+			("result", "verification"),
+			("outcome", "ok"),
+			("resolved_model", "mock-1.0"),
+			("input_tokens", "96"),
+			("output_tokens", "4"),
+			("charge_status", "estimate"),
+			("trace_id", ""),
+			("tool_use_id", ""),
+			("identity", ""),
+		],
+	);
+
+	// A failed probe is ledgered too, with nothing invented.
+	let (capture, _sub) = UsageCapture::install();
+	mock.set_verify(Err(TypeSafeError::Server(502)));
+	verify_once(mock.as_ref()).await;
+	assert_fields(
+		&capture.single(),
+		&[
+			("attribution", "infrastructure"),
+			("result", "verification"),
+			("outcome", "server_error"),
+			("input_tokens", "unknown"),
+			("charge_status", "unknown"),
+			("identity", ""),
+		],
+	);
+}
+
+#[tokio::test]
+async fn usage_event_one_per_attempt_and_no_event_without_a_call() {
+	let (capture, _sub) = UsageCapture::install();
+	let mock = Arc::new(MockClassifier::scripted(vec![
+		Ok(MockClassifier::answers_all_low()),
+		Err(TypeSafeError::Server(500)),
+	]));
+	let _guard = RuntimeGuard::install(pilot_config(Mode::Enforce), Some(mock.clone()));
+	let second = PendingToolUse::Complete {
+		id: "toolu_2".to_string(),
+		name: "Bash".to_string(),
+		input: json!({"command": "pnpm lint"}),
+	};
+	evaluate(
+		&plan(work_context()),
+		&[bash_use("pnpm test"), second],
+		&ctx(Mode::Enforce, None),
+	)
+	.await;
+	assert_eq!(mock.calls(), 2);
+	let mut ids: Vec<String> = capture
+		.events()
+		.iter()
+		.map(|e| e["tool_use_id"].clone())
+		.collect();
+	ids.sort();
+	assert_eq!(ids, ["toolu_1", "toolu_2"]);
+
+	// Tool uses that never reach the provider produce no usage event.
+	let (capture, _sub) = UsageCapture::install();
+	let unused = Arc::new(MockClassifier::scripted(vec![]));
+	let _guard2 = {
+		drop(_guard);
+		RuntimeGuard::install(pilot_config(Mode::Enforce), Some(unused.clone()))
+	};
+	evaluate(
+		&plan(work_context()),
+		&[PendingToolUse::Truncated {
+			id: "toolu_cut".to_string(),
+		}],
+		&ctx(Mode::Enforce, None),
+	)
+	.await;
+	assert_eq!(unused.calls(), 0);
+	assert!(capture.events().is_empty());
+}
+
+#[test]
+fn usage_keeps_provider_fields_verbatim() {
+	let usage: Usage = serde_json::from_value(json!({
+		"input_tokens": 120,
+		"output_tokens": 0,
+		"cache_read_input_tokens": 80,
+		"details": {"cached_tokens": 64, "note": "x"}
+	}))
+	.unwrap();
+	assert_eq!(usage.input_tokens, Some(120));
+	assert_eq!(usage.output_tokens, Some(0), "a reported zero stays zero");
+	assert_eq!(
+		usage_other(&usage),
+		"cache_read_input_tokens=80,details.cached_tokens=64"
+	);
+	let missing: Usage = serde_json::from_value(json!({})).unwrap();
+	assert_eq!(missing.input_tokens, None, "absent is unknown, not zero");
+	assert_eq!(missing.input_or_zero(), 0);
+}
+
+#[test]
+fn pricing_basis_is_verified_only_for_a_configured_verified_rate() {
+	let lookup = |pairs: &'static [(&'static str, &'static str)]| {
+		SafeguardsConfig::from_lookup(move |name| {
+			pairs
+				.iter()
+				.find(|(k, _)| *k == name)
+				.map(|(_, v)| v.to_string())
+		})
+		.0
+	};
+	assert_eq!(lookup(&[]).pricing_basis(), "estimate");
+	assert_eq!(
+		lookup(&[(ENV_PRICE_VERIFIED, "true")]).pricing_basis(),
+		"estimate",
+		"the built-in list price is never verified"
+	);
+	assert_eq!(
+		lookup(&[(ENV_PRICE_PER_MTOK, "0.042")]).pricing_basis(),
+		"estimate"
+	);
+	assert_eq!(
+		lookup(&[(ENV_PRICE_PER_MTOK, "0.042"), (ENV_PRICE_VERIFIED, "true")]).pricing_basis(),
+		"verified"
+	);
+	assert_eq!(
+		lookup(&[(ENV_PRICE_PER_MTOK, "abc"), (ENV_PRICE_VERIFIED, "true")]).pricing_basis(),
+		"estimate",
+		"an invalid rate falls back to the default estimate"
+	);
 }

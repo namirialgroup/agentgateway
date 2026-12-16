@@ -71,12 +71,30 @@ pub const ENV_LONG_CONTEXT: &str = "AGENTGATEWAY_SAFEGUARDS_LONG_CONTEXT";
 /// are folded into the trusted directories. Everyone else is shadow-only: the
 /// fold is computed and logged, never applied. Empty = shadow for all.
 pub const ENV_DESKTOP_MOUNT_IDENTITIES: &str = "AGENTGATEWAY_SAFEGUARDS_DESKTOP_MOUNT_IDENTITIES";
+/// USD per million classifier input tokens, for the usage ledger event only
+/// (never enforced as a budget).
+pub const ENV_PRICE_PER_MTOK: &str = "AGENTGATEWAY_SAFEGUARDS_PRICE_PER_MTOK";
+/// `true` marks `ENV_PRICE_PER_MTOK` as checked against the contract/invoice:
+/// usage events then report `pricing_basis=verified`. Without an explicitly
+/// configured rate the flag is ignored (the built-in list price is always an
+/// estimate).
+pub const ENV_PRICE_VERIFIED: &str = "AGENTGATEWAY_SAFEGUARDS_PRICE_VERIFIED";
 
 pub const PROVIDER_TYPESAFE: &str = "typesafe";
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_millis(30_000);
 pub const DEFAULT_MAX_CONCURRENCY: usize = 8;
 /// Hard cap on tool uses classified per turn; anything beyond is `unavailable`.
 pub const MAX_TOOL_USES_PER_TURN: usize = 32;
+/// TypeSafe public list price per million input tokens (USD) for jev-1.14.0
+/// (docs.typesafe.ai/models; output tokens are documented as free).
+pub const DEFAULT_PRICE_PER_MTOK_USD: f64 = 0.042;
+/// Upper bound accepted for `ENV_PRICE_PER_MTOK` (typo guard).
+pub const MAX_PRICE_PER_MTOK_USD: f64 = 1_000.0;
+/// Tracing target of the per-call classifier usage event.
+pub const USAGE_TARGET: &str = "safeguards.usage";
+/// Usage attribution source of classifier calls (gateway-funded, independent
+/// of the user's model entitlements and budgets).
+pub const USAGE_SOURCE: &str = "SAFEGUARD_CLASSIFIER";
 /// Identity allowlist entry that admits every *authenticated* principal.
 pub const IDENTITY_WILDCARD: &str = "*";
 /// Idle poll while the model is verified. A verified model is NOT re-probed
@@ -141,6 +159,12 @@ pub struct SafeguardsConfig {
 	pub desktop_mount_identities: Vec<String>,
 	pub max_concurrency: usize,
 	pub long_context: bool,
+	/// USD per million classifier input tokens (usage ledger only).
+	pub price_per_mtok_usd: f64,
+	/// `ENV_PRICE_PER_MTOK` was set to a valid value (not the built-in default).
+	pub price_configured: bool,
+	/// See `ENV_PRICE_VERIFIED`.
+	pub price_verified: bool,
 	pub api_key: Option<SecretString>,
 }
 
@@ -158,6 +182,9 @@ impl Default for SafeguardsConfig {
 			desktop_mount_identities: Vec::new(),
 			max_concurrency: DEFAULT_MAX_CONCURRENCY,
 			long_context: false,
+			price_per_mtok_usd: DEFAULT_PRICE_PER_MTOK_USD,
+			price_configured: false,
+			price_verified: false,
 			api_key: None,
 		}
 	}
@@ -180,6 +207,8 @@ impl std::fmt::Debug for SafeguardsConfig {
 			)
 			.field("max_concurrency", &self.max_concurrency)
 			.field("long_context", &self.long_context)
+			.field("price_per_mtok_usd", &self.price_per_mtok_usd)
+			.field("pricing_basis", &self.pricing_basis())
 			.field("api_key", &self.api_key.as_ref().map(|_| "[configured]"))
 			.finish()
 	}
@@ -255,6 +284,23 @@ impl SafeguardsConfig {
 				"1" | "true" | "yes"
 			);
 		}
+		if let Some(raw) = var(ENV_PRICE_PER_MTOK) {
+			match parse_price_per_mtok(&raw) {
+				Some(price) => {
+					cfg.price_per_mtok_usd = price;
+					cfg.price_configured = true;
+				},
+				None => warnings.push(format!(
+					"{ENV_PRICE_PER_MTOK}: expected a number in 0..={MAX_PRICE_PER_MTOK_USD}, keeping default {DEFAULT_PRICE_PER_MTOK_USD}"
+				)),
+			}
+		}
+		if let Some(raw) = var(ENV_PRICE_VERIFIED) {
+			cfg.price_verified = matches!(
+				raw.trim().to_ascii_lowercase().as_str(),
+				"1" | "true" | "yes"
+			);
+		}
 		if let Some(raw) = var(ENV_API_KEY) {
 			cfg.api_key = Some(SecretString::from(raw.trim().to_string()));
 		}
@@ -284,6 +330,16 @@ impl SafeguardsConfig {
 
 	pub fn active(&self) -> bool {
 		self.mode != Mode::Disabled
+	}
+
+	/// `verified` only for an explicitly configured rate marked verified;
+	/// anything else (including the built-in list price) is an `estimate`.
+	pub fn pricing_basis(&self) -> &'static str {
+		if self.price_configured && self.price_verified {
+			"verified"
+		} else {
+			"estimate"
+		}
 	}
 
 	/// The exact model name every classifier response must report.
@@ -389,6 +445,18 @@ fn listed(list: &[String], identity: Option<&str>) -> bool {
 	list
 		.iter()
 		.any(|allowed| allowed == IDENTITY_WILDCARD || allowed == id)
+}
+
+/// A finite, non-negative USD price per million tokens within the typo guard.
+pub fn parse_price_per_mtok(raw: &str) -> Option<f64> {
+	let price = raw.trim().parse::<f64>().ok()?;
+	(price.is_finite() && (0.0..=MAX_PRICE_PER_MTOK_USD).contains(&price)).then_some(price)
+}
+
+/// Cost of one classifier call: input tokens at `price_per_mtok_usd` per
+/// million.
+pub fn classifier_cost_usd(input_tokens: u64, price_per_mtok_usd: f64) -> f64 {
+	input_tokens as f64 * price_per_mtok_usd / 1_000_000.0
 }
 
 fn split_list(raw: &str) -> Vec<String> {
@@ -575,7 +643,30 @@ pub async fn verify_once(classifier: &dyn Classifier) -> Verification {
 		return state;
 	}
 	let expected = config.expected_model().to_string();
-	let state = match classifier.verify(&expected).await {
+	let probe = classifier.verify(&expected).await;
+	// The probe is billable inference: ledger it as gateway overhead (no
+	// principal, no parent request), never as anyone's consumption.
+	let (provider, model) = (classifier.provider(), classifier.model());
+	let call = match &probe {
+		Ok(v) => UsageCall::answered(
+			None,
+			"",
+			provider,
+			model,
+			"verification",
+			if v.resolved == expected {
+				"ok"
+			} else {
+				"model_mismatch"
+			},
+			&v.resolved,
+			&v.usage,
+			v.latency,
+		),
+		Err(error) => UsageCall::failed(None, "", provider, model, "verification", error.label()),
+	};
+	log_usage(&config, &call);
+	let state = match probe {
 		Ok(verification) if verification.resolved == expected => {
 			info!(
 				safeguards.model = %verification.requested,
@@ -967,6 +1058,20 @@ pub async fn evaluate(
 						Some(outcome.latency),
 					);
 					record_tokens(ctx, &provider, &model, &outcome.response.usage);
+					log_usage(
+						&rt.config,
+						&UsageCall::answered(
+							Some(ctx),
+							&id,
+							&provider,
+							&model,
+							"model_mismatch",
+							"model_mismatch",
+							&outcome.response.model,
+							&outcome.response.usage,
+							outcome.latency,
+						),
+					);
 					warn!(
 						safeguards.expected_model = %expected_model,
 						safeguards.resolved_model = %outcome.response.model,
@@ -982,8 +1087,22 @@ pub async fn evaluate(
 				Ok(outcome) => {
 					record_call(ctx, &provider, &model, "ok", Some(outcome.latency));
 					record_tokens(ctx, &provider, &model, &outcome.response.usage);
-					summary.input_tokens += outcome.response.usage.input_tokens;
-					summary.output_tokens += outcome.response.usage.output_tokens;
+					log_usage(
+						&rt.config,
+						&UsageCall::answered(
+							Some(ctx),
+							&id,
+							&provider,
+							&model,
+							"ok",
+							"ok",
+							&outcome.response.model,
+							&outcome.response.usage,
+							outcome.latency,
+						),
+					);
+					summary.input_tokens += outcome.response.usage.input_or_zero();
+					summary.output_tokens += outcome.response.usage.output_or_zero();
 					summary.max_latency_ms = summary.max_latency_ms.max(outcome.latency.as_millis());
 					let (verdict, reason) = policy::combine_with_reason(&outcome.response.answers, floor);
 					*summary.reasons.entry(reason).or_default() += 1;
@@ -992,6 +1111,14 @@ pub async fn evaluate(
 				Err(error) => {
 					summary.classifier_errors += 1;
 					record_call(ctx, &provider, &model, error.label(), None);
+					let result = match error {
+						TypeSafeError::Timeout(_) => "timeout",
+						_ => "error",
+					};
+					log_usage(
+						&rt.config,
+						&UsageCall::failed(Some(ctx), &id, &provider, &model, result, error.label()),
+					);
 					warn!(
 						safeguards.error = error.label(),
 						"safeguards classifier call failed"
@@ -1141,8 +1268,8 @@ fn record_call(
 fn record_tokens(ctx: &EvalContext, provider: &str, model: &str, usage: &typesafe::Usage) {
 	if let Some(metrics) = ctx.metrics.as_deref() {
 		for (direction, count) in [
-			("input", usage.input_tokens),
-			("output", usage.output_tokens),
+			("input", usage.input_or_zero()),
+			("output", usage.output_or_zero()),
 		] {
 			if count > 0 {
 				metrics
@@ -1156,6 +1283,149 @@ fn record_tokens(ctx: &EvalContext, provider: &str, model: &str, usage: &typesaf
 			}
 		}
 	}
+}
+
+/// One classifier call attempt, as reported to the usage ledger.
+pub(crate) struct UsageCall<'a> {
+	/// `None` = verification probe: gateway overhead with no principal.
+	ctx: Option<&'a EvalContext>,
+	tool_use_id: &'a str,
+	provider: &'a str,
+	model: &'a str,
+	/// `ok | model_mismatch | error | timeout | verification`.
+	result: &'static str,
+	/// Static detail label: `ok`, `model_mismatch` or the error label.
+	outcome: &'static str,
+	/// Provider-reported model and usage; `None` when no answer was received.
+	answered: Option<(&'a str, &'a typesafe::Usage)>,
+	latency: Option<Duration>,
+}
+
+impl<'a> UsageCall<'a> {
+	#[allow(clippy::too_many_arguments)]
+	fn answered(
+		ctx: Option<&'a EvalContext>,
+		tool_use_id: &'a str,
+		provider: &'a str,
+		model: &'a str,
+		result: &'static str,
+		outcome: &'static str,
+		resolved_model: &'a str,
+		usage: &'a typesafe::Usage,
+		latency: Duration,
+	) -> Self {
+		Self {
+			ctx,
+			tool_use_id,
+			provider,
+			model,
+			result,
+			outcome,
+			answered: Some((resolved_model, usage)),
+			latency: Some(latency),
+		}
+	}
+
+	fn failed(
+		ctx: Option<&'a EvalContext>,
+		tool_use_id: &'a str,
+		provider: &'a str,
+		model: &'a str,
+		result: &'static str,
+		outcome: &'static str,
+	) -> Self {
+		Self {
+			ctx,
+			tool_use_id,
+			provider,
+			model,
+			result,
+			outcome,
+			answered: None,
+			latency: None,
+		}
+	}
+}
+
+/// A provider-reported value, or `unknown` when none was reported. Never a
+/// made-up zero.
+struct Reported<T>(Option<T>);
+
+impl<T: std::fmt::Display> std::fmt::Display for Reported<T> {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match &self.0 {
+			Some(value) => value.fmt(f),
+			None => f.write_str("unknown"),
+		}
+	}
+}
+
+/// Undocumented numeric usage fields (e.g. a future cached-token count) as
+/// `name=value` pairs, one nesting level deep; non-numeric values are dropped.
+fn usage_other(usage: &typesafe::Usage) -> String {
+	let mut out = Vec::new();
+	for (key, value) in &usage.other {
+		match value {
+			Value::Number(n) => out.push(format!("{key}={n}")),
+			Value::Object(map) => out.extend(
+				map
+					.iter()
+					.filter_map(|(sub, v)| v.as_number().map(|n| format!("{key}.{sub}={n}"))),
+			),
+			_ => {},
+		}
+	}
+	out.join(",")
+}
+
+/// One usage ledger event (target `safeguards.usage`) per classifier call
+/// attempt, including failures and verification probes. Classifier
+/// consumption only: it is never added to the parent inference's usage or
+/// cost. Counts, static labels, correlation ids and the identity value
+/// `log_summary` logs — never prompts, state, paths or other content. Log
+/// only: no budget is enforced.
+///
+/// `charge_status` is `estimate` when the provider reported billable input
+/// tokens, else `unknown` (TypeSafe does not document whether failed or
+/// timed-out calls are billed). There is no `confirmed` state: that needs a
+/// provider invoice.
+fn log_usage(config: &SafeguardsConfig, call: &UsageCall<'_>) {
+	let (resolved_model, usage) = match call.answered {
+		Some((model, usage)) => (Some(model), Some(usage)),
+		None => (None, None),
+	};
+	let input_tokens = usage.and_then(|u| u.input_tokens);
+	let cost = input_tokens.map(|n| classifier_cost_usd(n, config.price_per_mtok_usd));
+	let (attribution, trace_id, identity) = match call.ctx {
+		Some(ctx) => (
+			"user",
+			ctx.trace_id.as_deref().unwrap_or(""),
+			ctx.identity.as_deref().unwrap_or(""),
+		),
+		None => ("infrastructure", "", ""),
+	};
+	info!(
+		target: USAGE_TARGET,
+		usage_source = USAGE_SOURCE,
+		attribution = attribution,
+		result = call.result,
+		outcome = call.outcome,
+		provider = call.provider,
+		model = call.model,
+		resolved_model = %Reported(resolved_model),
+		input_tokens = %Reported(input_tokens),
+		output_tokens = %Reported(usage.and_then(|u| u.output_tokens)),
+		usage_other = %usage.map(usage_other).unwrap_or_default(),
+		latency_ms = %Reported(call.latency.map(|l| l.as_millis() as u64)),
+		cost_usd_estimate = %Reported(cost),
+		price_per_mtok_usd = config.price_per_mtok_usd,
+		pricing_basis = config.pricing_basis(),
+		charge_status = if cost.is_some() { "estimate" } else { "unknown" },
+		trace_id = trace_id,
+		tool_use_id = call.tool_use_id,
+		identity = identity,
+		"safeguards classifier usage"
+	);
 }
 
 /// Sanitized per-turn summary: counts and static labels only — never tool

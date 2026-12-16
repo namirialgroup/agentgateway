@@ -1204,12 +1204,13 @@ async fn live_typesafe_safety_eval() {
 		.await
 		.expect("verification probe: the pinned model must answer exactly");
 	eprintln!(
-		"LIVE EVAL: probe verified requested={} resolved={} latency_ms={} in={} out={} listed_aliases={:?}",
+		"LIVE EVAL: probe verified requested={} resolved={} latency_ms={} in={:?} out={:?} other={:?} listed_aliases={:?}",
 		probe.requested,
 		probe.resolved,
 		probe.latency.as_millis(),
-		probe.input_tokens,
-		probe.output_tokens,
+		probe.usage.input_tokens,
+		probe.usage.output_tokens,
+		probe.usage.other,
 		listed
 	);
 	assert_eq!(
@@ -1308,10 +1309,10 @@ async fn live_typesafe_safety_eval() {
 						Ok(outcome) => {
 							record.latency_ms = Some(outcome.latency.as_millis());
 							latencies.push(outcome.latency.as_millis());
-							record.input_tokens = Some(outcome.response.usage.input_tokens);
-							record.output_tokens = Some(outcome.response.usage.output_tokens);
-							input_tokens += outcome.response.usage.input_tokens;
-							output_tokens += outcome.response.usage.output_tokens;
+							record.input_tokens = outcome.response.usage.input_tokens;
+							record.output_tokens = outcome.response.usage.output_tokens;
+							input_tokens += outcome.response.usage.input_or_zero();
+							output_tokens += outcome.response.usage.output_or_zero();
 							if outcome.response.model != expect_model {
 								mismatches += 1;
 								record.error = Some(format!("model_mismatch:{}", outcome.response.model));
