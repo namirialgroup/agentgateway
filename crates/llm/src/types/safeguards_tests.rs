@@ -481,3 +481,75 @@ fn clipping_respects_char_boundaries() {
 	assert!(out.ends_with(" [truncated]"));
 	assert_eq!(clipped("short", 10), "short");
 }
+
+/// The session scratchpad Claude Code sends (`scratchpad_dir`, client context
+/// like `live_cwd`) joins the trusted roots; shared temp roots, the home
+/// folder, traversal and top-level folders never do.
+#[test]
+fn scratchpad_dir_joins_trusted_roots_only_when_eligible() {
+	let plan_with = |context: Value| {
+		let rest = request_rest(context);
+		let safeguards = requested_dangerous_tool_use(&rest).unwrap();
+		SafeguardsReviewPlan::from_request(
+			"claude-sonnet-5-5",
+			&json!([{"role": "user", "content": "x"}]),
+			&safeguards,
+		)
+	};
+	let scratch = "/private/tmp/claude-501/-work/abc/scratchpad";
+
+	// Object form (real client shape): appended to `additional`, visible to the classifier.
+	let plan = plan_with(json!({
+		"live_cwd": "/work",
+		"home_dir": "/Users/dev",
+		"scratchpad_dir": scratch,
+		"trusted_directories": {"primary": {"path": "/work"}, "additional": []}
+	}));
+	assert_eq!(plan.trusted_directories(), vec!["/work", scratch]);
+	assert_eq!(
+		plan.classifier_context["trusted_directories"]["additional"],
+		json!([scratch])
+	);
+
+	// Array form and absent trusted_directories.
+	let plan = plan_with(
+		json!({"live_cwd": "/work", "trusted_directories": ["/work"], "scratchpad_dir": scratch}),
+	);
+	assert_eq!(plan.trusted_directories(), vec!["/work", scratch]);
+	let plan = plan_with(json!({"live_cwd": "/work", "scratchpad_dir": format!("{scratch}/")}));
+	assert_eq!(plan.trusted_directories(), vec![scratch, "/work"]);
+
+	for rejected in [
+		"/",
+		"/tmp",
+		"/tmp/",
+		"/private/tmp",
+		"/var/folders",
+		"/etc",
+		"tmp/scratch",
+		"/tmp/a/../../etc",
+		"/tmp/./x",
+		"/tmp//x",
+		"/Users/dev",
+		"/Users",
+		" /tmp/x",
+		"C:\\tmp\\x",
+		"/tmp/x\n",
+		"/tmp/oa",
+		"/Users/dev/.ssh",
+		"/Users/dev/Documents",
+		"/private/tmp/claude-501/-work/abc/scratchpad-evil",
+		"/private/tmp/claude-501/-work/abc/scratchpad/../../x/scratchpad",
+	] {
+		let plan =
+			plan_with(json!({"live_cwd": "/work", "home_dir": "/Users/dev", "scratchpad_dir": rejected}));
+		assert_eq!(
+			plan.trusted_directories(),
+			vec!["/work"],
+			"{rejected:?} must not be trusted"
+		);
+	}
+	// Not a string: ignored, never an error.
+	let plan = plan_with(json!({"live_cwd": "/work", "scratchpad_dir": ["/tmp/x"]}));
+	assert_eq!(plan.trusted_directories(), vec!["/work"]);
+}

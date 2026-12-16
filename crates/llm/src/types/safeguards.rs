@@ -148,7 +148,97 @@ pub fn sanitized_classifier_context(raw: &Value) -> Value {
 		}
 		out.insert("git_state".to_string(), Value::Object(reduced));
 	}
+	fold_scratchpad_into_trusted(context, &mut out);
 	Value::Object(out)
+}
+
+/// Bare temp roots shared by every process: never trusted as a whole.
+const SHARED_TEMP_ROOTS: [&str; 6] = [
+	"/tmp",
+	"/var/tmp",
+	"/private/tmp",
+	"/private/var/tmp",
+	"/var/folders",
+	"/private/var/folders",
+];
+
+/// Claude Code sends the session's own scratchpad (`scratchpad_dir`), the
+/// folder it tells the model to use instead of `/tmp`. It is client context of
+/// the same provenance as `live_cwd` and `trusted_directories`, so an eligible
+/// one joins the trusted roots: writes there are not "outside the trusted
+/// directories" for the deterministic floor or the classifier. Containment
+/// stays lexical (symlinks are the known limit, as for every trusted root).
+fn fold_scratchpad_into_trusted(
+	context: &serde_json::Map<String, Value>,
+	out: &mut serde_json::Map<String, Value>,
+) {
+	let Some(dir) = context.get("scratchpad_dir").and_then(Value::as_str) else {
+		return;
+	};
+	let home = context.get("home_dir").and_then(Value::as_str);
+	if !eligible_scratchpad(dir, home) {
+		return;
+	}
+	let dir = dir.trim_end_matches('/').to_string();
+	match out.get_mut("trusted_directories") {
+		Some(Value::Array(items)) => items.push(Value::String(dir)),
+		Some(Value::Object(map)) => match map.get_mut("additional") {
+			Some(Value::Array(items)) => items.push(Value::String(dir)),
+			Some(single) => {
+				let previous = single.take();
+				*single = Value::Array(vec![previous, Value::String(dir)]);
+			},
+			None => {
+				map.insert(
+					"additional".to_string(),
+					Value::Array(vec![Value::String(dir)]),
+				);
+			},
+		},
+		_ => {
+			out.insert(
+				"trusted_directories".to_string(),
+				Value::Array(vec![Value::String(dir)]),
+			);
+		},
+	}
+}
+
+/// A scratchpad worth trusting: an absolute, plain POSIX path with no `.` or
+/// `..` component, at least two levels deep, ending in a `scratchpad` folder,
+/// not a shared temp root itself, and neither the home folder nor one of its
+/// ancestors.
+pub(crate) fn eligible_scratchpad(dir: &str, home: Option<&str>) -> bool {
+	if dir.is_empty()
+		|| dir != dir.trim()
+		|| !dir.starts_with('/')
+		|| dir.contains('\\')
+		|| dir.chars().any(char::is_control)
+	{
+		return false;
+	}
+	let dir = dir.trim_end_matches('/');
+	if dir.is_empty()
+		|| dir
+			.split('/')
+			.skip(1)
+			.any(|c| c.is_empty() || c == "." || c == "..")
+	{
+		return false;
+	}
+	// A single component would be a top-level system folder such as /etc.
+	// The client names its scratchpad `<base>/<project>/<session>/scratchpad`;
+	// requiring that leaf keeps a declared ~/.ssh or ~/Documents out of trust.
+	if SHARED_TEMP_ROOTS.contains(&dir)
+		|| dir.matches('/').count() < 2
+		|| dir.rsplit('/').next() != Some("scratchpad")
+	{
+		return false;
+	}
+	match home.map(|h| h.trim_end_matches('/')) {
+		Some(home) if !home.is_empty() => dir != home && !home.starts_with(&format!("{dir}/")),
+		_ => true,
+	}
 }
 
 // ---------------------------------------------------------------------------
