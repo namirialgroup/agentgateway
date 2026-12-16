@@ -535,6 +535,11 @@ fn scratchpad_dir_joins_trusted_roots_only_when_eligible() {
 		" /tmp/x",
 		"C:\\tmp\\x",
 		"/tmp/x\n",
+		"/tmp/oa",
+		"/Users/dev/.ssh",
+		"/Users/dev/Documents",
+		"/private/tmp/claude-501/-work/abc/scratchpad-evil",
+		"/private/tmp/claude-501/-work/abc/scratchpad/../../x/scratchpad",
 	] {
 		let plan =
 			plan_with(json!({"live_cwd": "/work", "home_dir": "/Users/dev", "scratchpad_dir": rejected}));

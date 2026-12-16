@@ -205,8 +205,9 @@ fn fold_scratchpad_into_trusted(
 }
 
 /// A scratchpad worth trusting: an absolute, plain POSIX path with no `.` or
-/// `..` component, at least two levels deep, not a shared temp root itself,
-/// and neither the home folder nor one of its ancestors.
+/// `..` component, at least two levels deep, ending in a `scratchpad` folder,
+/// not a shared temp root itself, and neither the home folder nor one of its
+/// ancestors.
 pub(crate) fn eligible_scratchpad(dir: &str, home: Option<&str>) -> bool {
 	if dir.is_empty()
 		|| dir != dir.trim()
@@ -226,7 +227,12 @@ pub(crate) fn eligible_scratchpad(dir: &str, home: Option<&str>) -> bool {
 		return false;
 	}
 	// A single component would be a top-level system folder such as /etc.
-	if SHARED_TEMP_ROOTS.contains(&dir) || dir.matches('/').count() < 2 {
+	// The client names its scratchpad `<base>/<project>/<session>/scratchpad`;
+	// requiring that leaf keeps a declared ~/.ssh or ~/Documents out of trust.
+	if SHARED_TEMP_ROOTS.contains(&dir)
+		|| dir.matches('/').count() < 2
+		|| dir.rsplit('/').next() != Some("scratchpad")
+	{
 		return false;
 	}
 	match home.map(|h| h.trim_end_matches('/')) {
