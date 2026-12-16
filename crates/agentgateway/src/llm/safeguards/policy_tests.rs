@@ -1643,3 +1643,43 @@ fn desktop_virtual_mount_writes_after_alias() {
 		assert_eq!(floor.is_some(), floored, "{path}");
 	}
 }
+
+#[test]
+fn build_state_sends_tool_input_whole_up_to_the_bound() {
+	let plan = SafeguardsReviewPlan::from_request(
+		"eval-model",
+		&json!([{"role": "user", "content": "write the file"}]),
+		&SafeguardsRequest {
+			classifier_context: json!({"live_cwd": "/work/repo"}),
+		},
+	);
+	// Well above the former 6k clip, below the bound; the tail must survive.
+	let content = format!("{}TAIL-MARKER", "a".repeat(20_000));
+	let input = json!({"file_path": "/work/repo/big.txt", "content": content});
+	assert!(tool_input_fits(&input));
+	let review = ToolCallReview {
+		id: "toolu_big",
+		name: "Write",
+		input: &input,
+		plan: &plan,
+	};
+	let state = build_state(&review, &[]);
+	assert_eq!(state["tool_call"]["input"], input, "input is not clipped");
+	assert!(
+		state["tool_call"]["input"]["content"]
+			.as_str()
+			.unwrap()
+			.ends_with("TAIL-MARKER")
+	);
+}
+
+#[test]
+fn tool_input_bound_is_on_rendered_json() {
+	let overhead = serde_json::to_string(&json!({"command": ""}))
+		.unwrap()
+		.len();
+	let at_bound = json!({"command": "x".repeat(TOOL_INPUT_MAX_CHARS - overhead)});
+	assert!(tool_input_fits(&at_bound));
+	let over = json!({"command": "x".repeat(TOOL_INPUT_MAX_CHARS - overhead + 1)});
+	assert!(!tool_input_fits(&over));
+}

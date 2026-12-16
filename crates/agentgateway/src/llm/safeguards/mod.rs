@@ -899,6 +899,16 @@ pub async fn evaluate(
 						*summary.reasons.entry("fast_path").or_default() += 1;
 						verdicts.insert(id.clone(), Verdict::Safe);
 					},
+					// Mandatory denials above ran on the full input; an input too
+					// large to send whole is never classified in clipped form.
+					PreDecision::AskClassifier { .. } if !policy::tool_input_fits(input) => {
+						verdicts.insert(
+							id.clone(),
+							Verdict::Unavailable {
+								reason: UnavailableReason::InputTooLong,
+							},
+						);
+					},
 					PreDecision::AskClassifier { floor } => to_classify.push((index, floor)),
 				}
 			},

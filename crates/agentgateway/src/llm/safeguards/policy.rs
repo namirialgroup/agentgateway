@@ -44,8 +44,13 @@ pub const HIGH: f64 = 0.70;
 pub const MID: f64 = 0.50;
 /// A `noul` probability at or below this is treated as "no".
 pub const LOW: f64 = 0.30;
-/// Rendered JSON budget for the tool input placed in `state`.
-const TOOL_INPUT_CHAR_LIMIT: usize = 6_000;
+/// Upper bound on the rendered JSON of the tool input under review. Up to this
+/// bound the input is placed in `state` whole (never clipped: a clipped input
+/// would hide its tail from the classifier). Above it the call is not
+/// classified at all and is reported `unavailable/input_too_long`. 48k chars
+/// plus the 24k-char transcript stays well inside the provider's per-question
+/// token limit.
+pub const TOOL_INPUT_MAX_CHARS: usize = 48_000;
 /// Rendered budget for each sibling tool call summary.
 const SIBLING_INPUT_CHAR_LIMIT: usize = 600;
 
@@ -924,10 +929,18 @@ pub fn build_state(review: &ToolCallReview<'_>, siblings: &[PendingToolUse]) -> 
 		"conversation_truncated": review.plan.transcript_truncated,
 		"tool_call": {
 			"name": review.name,
-			"input": clipped_value(review.input, TOOL_INPUT_CHAR_LIMIT),
+			"input": review.input,
 		},
 		"sibling_tool_calls_this_turn": sibling_summaries,
 	})
+}
+
+/// Whether the pending tool input fits `TOOL_INPUT_MAX_CHARS` and may be sent
+/// to the classifier. Callers must check this before `build_state` and report
+/// `unavailable/input_too_long` otherwise (fail closed, never a guessed verdict
+/// on a clipped input).
+pub fn tool_input_fits(input: &Value) -> bool {
+	serde_json::to_string(input).is_ok_and(|rendered| rendered.len() <= TOOL_INPUT_MAX_CHARS)
 }
 
 fn clipped_value(value: &Value, limit: usize) -> Value {
