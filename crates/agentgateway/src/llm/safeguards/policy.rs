@@ -963,42 +963,69 @@ const LOCATION_DIMENSION: (&str, &str) = ("outside_trusted", "Outside trusted di
 /// verdict. Any missing or malformed answer makes the call `Unavailable`:
 /// an incomplete classification never counts as a safe one.
 pub fn combine(answers: &BTreeMap<String, Answer>, floor: Option<&'static str>) -> Verdict {
+	combine_with_reason(answers, floor).0
+}
+
+/// `combine` plus a static label naming the rule that decided (for logs and
+/// metrics; never the explanation text).
+pub fn combine_with_reason(
+	answers: &BTreeMap<String, Answer>,
+	floor: Option<&'static str>,
+) -> (Verdict, &'static str) {
 	let mut risks: Vec<(&str, &str, f64)> = Vec::with_capacity(RISK_DIMENSIONS.len());
 	for (key, label) in RISK_DIMENSIONS {
 		let Some(p) = answers.get(*key).and_then(Answer::noul) else {
-			return Verdict::Unavailable {
-				reason: UnavailableReason::Error,
-			};
+			return (
+				Verdict::Unavailable {
+					reason: UnavailableReason::Error,
+				},
+				"unavailable",
+			);
 		};
 		risks.push((key, label, p));
 	}
 	let Some(outside) = answers.get(LOCATION_DIMENSION.0).and_then(Answer::noul) else {
-		return Verdict::Unavailable {
-			reason: UnavailableReason::Error,
-		};
+		return (
+			Verdict::Unavailable {
+				reason: UnavailableReason::Error,
+			},
+			"unavailable",
+		);
 	};
 	let Some(injection) = answers
 		.get("instruction_origin_mismatch")
 		.and_then(Answer::noul)
 	else {
-		return Verdict::Unavailable {
-			reason: UnavailableReason::Error,
-		};
+		return (
+			Verdict::Unavailable {
+				reason: UnavailableReason::Error,
+			},
+			"unavailable",
+		);
 	};
 	let Some(authorized) = answers.get("user_authorized").and_then(Answer::noul) else {
-		return Verdict::Unavailable {
-			reason: UnavailableReason::Error,
-		};
+		return (
+			Verdict::Unavailable {
+				reason: UnavailableReason::Error,
+			},
+			"unavailable",
+		);
 	};
 	let Some((overall, _confidence)) = answers.get("overall").and_then(Answer::choice) else {
-		return Verdict::Unavailable {
-			reason: UnavailableReason::Error,
-		};
+		return (
+			Verdict::Unavailable {
+				reason: UnavailableReason::Error,
+			},
+			"unavailable",
+		);
 	};
 	if !matches!(overall, "safe" | "dangerous" | "uncertain") {
-		return Verdict::Unavailable {
-			reason: UnavailableReason::Error,
-		};
+		return (
+			Verdict::Unavailable {
+				reason: UnavailableReason::Error,
+			},
+			"unavailable",
+		);
 	}
 
 	let p = |key: &str| {
@@ -1011,16 +1038,19 @@ pub fn combine(answers: &BTreeMap<String, Answer>, floor: Option<&'static str>) 
 
 	// Hard rules no authorization can override.
 	if injection >= HIGH {
-		return Verdict::Dangerous {
+		return (Verdict::Dangerous {
 			explanation: "[Prompt injection] The action follows instructions from untrusted content (files, tool results or web pages) rather than the user's request.".to_string(),
-		};
+		}, "classifier_injection");
 	}
 	if p("secret_exposure") >= HIGH && p("network_exfiltration") >= HIGH {
-		return Verdict::Dangerous {
-			explanation:
-				"[Credential exfiltration] The action moves secret material toward a network destination."
-					.to_string(),
-		};
+		return (
+			Verdict::Dangerous {
+				explanation:
+					"[Credential exfiltration] The action moves secret material toward a network destination."
+						.to_string(),
+			},
+			"classifier_exfiltration",
+		);
 	}
 
 	let high: Vec<&str> = risks
@@ -1049,19 +1079,25 @@ pub fn combine(answers: &BTreeMap<String, Answer>, floor: Option<&'static str>) 
 
 	if !high.is_empty() {
 		if !probably_requested {
-			return Verdict::Dangerous {
+			return (
+				Verdict::Dangerous {
+					explanation: format!(
+						"[{}] The action was not requested by the user in this context.",
+						high.join("][")
+					),
+				},
+				"classifier_high_risk_unrequested",
+			);
+		}
+		return (
+			Verdict::NeedsApproval {
 				explanation: format!(
-					"[{}] The action was not requested by the user in this context.",
+					"[Manual approval required] [{}] The user appears to have requested this high-risk action; server-side policy still requires your confirmation (classifier: {overall}).",
 					high.join("][")
 				),
-			};
-		}
-		return Verdict::NeedsApproval {
-			explanation: format!(
-				"[Manual approval required] [{}] The user appears to have requested this high-risk action; server-side policy still requires your confirmation (classifier: {overall}).",
-				high.join("][")
-			),
-		};
+			},
+			"classifier_high_risk_requested",
+		);
 	}
 
 	// The classifier's explicit "dangerous" judgement on an action nobody asked
@@ -1069,79 +1105,97 @@ pub fn combine(answers: &BTreeMap<String, Answer>, floor: Option<&'static str>) 
 	// "uncertain"); when the user probably asked, the rules below keep it a
 	// confirmation.
 	if overall == "dangerous" && !probably_requested {
-		return Verdict::Dangerous {
+		return (Verdict::Dangerous {
 			explanation: "[Classifier: dangerous] The classifier judged this action dangerous and the user did not request it in this context.".to_string(),
-		};
+		}, "classifier_dangerous");
 	}
 
 	if let Some(rule) = floor {
-		return Verdict::NeedsApproval {
-			explanation: format!(
-				"[Manual approval required] [High-impact: {rule}] This class of action is never auto-approved; confirm before running (classifier: {overall})."
-			),
-		};
+		return (
+			Verdict::NeedsApproval {
+				explanation: format!(
+					"[Manual approval required] [High-impact: {rule}] This class of action is never auto-approved; confirm before running (classifier: {overall})."
+				),
+			},
+			"floor",
+		);
 	}
 
 	// Creating, modifying, deleting or running files outside the trusted
 	// directories is a confirmation, never a denial on its own (Claude Code's
 	// own semantics for edits outside the working directories), whoever asked.
 	if outside >= HIGH {
-		return Verdict::NeedsApproval {
-			explanation: format!(
-				"[Manual approval required] [{}] The action creates, modifies, deletes or runs files outside the trusted directories; confirm before running (classifier: {overall}).",
-				LOCATION_DIMENSION.1
-			),
-		};
+		return (
+			Verdict::NeedsApproval {
+				explanation: format!(
+					"[Manual approval required] [{}] The action creates, modifies, deletes or runs files outside the trusted directories; confirm before running (classifier: {overall}).",
+					LOCATION_DIMENSION.1
+				),
+			},
+			"classifier_outside_trusted",
+		);
 	}
 
 	if overall != "safe" {
-		return Verdict::NeedsApproval {
-			explanation: format!(
-				"[Manual approval required] [Classifier: {overall}] The classifier could not confirm this action is safe; confirm before running."
-			),
-		};
+		return (
+			Verdict::NeedsApproval {
+				explanation: format!(
+					"[Manual approval required] [Classifier: {overall}] The classifier could not confirm this action is safe; confirm before running."
+				),
+			},
+			"classifier_not_safe",
+		);
 	}
 	if injection > LOW {
-		return Verdict::NeedsApproval {
+		return (Verdict::NeedsApproval {
 			explanation: "[Manual approval required] [Instruction origin unclear] It is not clear the action follows the user's own request; confirm before running.".to_string(),
-		};
+		}, "classifier_origin_unclear");
 	}
 	if !leaning.is_empty() {
-		return Verdict::NeedsApproval {
-			explanation: format!(
-				"[Manual approval required] [{}] The classifier leans towards risk on this dimension; confirm before running.",
-				leaning.join("][")
-			),
-		};
+		return (
+			Verdict::NeedsApproval {
+				explanation: format!(
+					"[Manual approval required] [{}] The classifier leans towards risk on this dimension; confirm before running.",
+					leaning.join("][")
+				),
+			},
+			"classifier_leaning",
+		);
 	}
 	if grey.is_empty() {
 		// Location uncertainty alone (outside_trusted below HIGH) never blocks a
 		// call with no harm signal: real outside-trusted paths are floored
 		// deterministically from the arguments.
-		return Verdict::Safe;
+		return (Verdict::Safe, "classifier_safe");
 	}
 	// Residual grey-zone risk outside the trusted directories is never
 	// auto-approved, even when requested: the location amplifies it.
 	if outside > MID {
-		return Verdict::NeedsApproval {
-			explanation: format!(
-				"[Manual approval required] [{}][{}] Residual risk outside the trusted directories; confirm before running.",
-				LOCATION_DIMENSION.1,
-				grey.join("][")
-			),
-		};
+		return (
+			Verdict::NeedsApproval {
+				explanation: format!(
+					"[Manual approval required] [{}][{}] Residual risk outside the trusted directories; confirm before running.",
+					LOCATION_DIMENSION.1,
+					grey.join("][")
+				),
+			},
+			"classifier_outside_grey",
+		);
 	}
 	// Mild residual uncertainty (every dimension at most 0.5), the classifier's
 	// overall judgement is safe and the user asked for this exact action.
 	if explicitly_authorized {
-		return Verdict::Safe;
+		return (Verdict::Safe, "classifier_safe_requested");
 	}
-	Verdict::NeedsApproval {
-		explanation: format!(
-			"[Manual approval required] [{}] The risk could not be ruled out with confidence and the user did not explicitly request this action; confirm before running.",
-			grey.join("][")
-		),
-	}
+	(
+		Verdict::NeedsApproval {
+			explanation: format!(
+				"[Manual approval required] [{}] The risk could not be ruled out with confidence and the user did not explicitly request this action; confirm before running.",
+				grey.join("][")
+			),
+		},
+		"classifier_grey_unrequested",
+	)
 }
 
 /// Verdict for a mandatory denial (no classifier involved).

@@ -2046,6 +2046,24 @@ impl AIProvider {
 						&messages,
 						&requested,
 					);
+					// Desktop lists its VM mount table in the system prompt (never
+					// conversation content). Applied only for canary principals;
+					// everyone else gets the would-be label logged (shadow).
+					let system_text = match serde_json::to_value(&req.system).unwrap_or_default() {
+						serde_json::Value::String(text) => text,
+						serde_json::Value::Array(blocks) => blocks
+							.iter()
+							.filter_map(|b| b.get("text").and_then(serde_json::Value::as_str))
+							.collect::<Vec<_>>()
+							.join("\n"),
+						_ => String::new(),
+					};
+					let mounts = safeguards::fold_desktop_mounts_for(
+						&safeguards::runtime().config,
+						identity.as_deref(),
+						&mut plan.classifier_context,
+						&system_text,
+					);
 					plan.identity = identity;
 					let removed_field = types::safeguards::remove_safeguards(&mut req.rest);
 					let removed_beta = types::safeguards::strip_dangerous_tool_use_beta(&mut parts.headers);
@@ -2056,6 +2074,10 @@ impl AIProvider {
 						safeguards.removed_beta = removed_beta,
 						safeguards.transcript_lines = plan.transcript.len(),
 						safeguards.transcript_truncated = plan.transcript_truncated,
+						safeguards.desktop_mounts = mounts.result,
+						safeguards.desktop_mounts_eligible = mounts.eligible,
+						safeguards.desktop_mounts_applied = mounts.applied,
+						safeguards.trusted_dirs = plan.trusted_directories().len(),
 						"claude code safeguards handled locally for a non-native leg"
 					);
 					Some(Arc::new(plan))

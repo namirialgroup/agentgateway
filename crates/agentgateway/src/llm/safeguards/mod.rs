@@ -67,6 +67,10 @@ pub const ENV_ROUTES: &str = "AGENTGATEWAY_SAFEGUARDS_ROUTES";
 pub const ENV_IDENTITIES: &str = "AGENTGATEWAY_SAFEGUARDS_IDENTITIES";
 pub const ENV_MAX_CONCURRENCY: &str = "AGENTGATEWAY_SAFEGUARDS_MAX_CONCURRENCY";
 pub const ENV_LONG_CONTEXT: &str = "AGENTGATEWAY_SAFEGUARDS_LONG_CONTEXT";
+/// Principals (JWT `sub`, or `*`) for which Desktop's virtual session mounts
+/// are folded into the trusted directories. Everyone else is shadow-only: the
+/// fold is computed and logged, never applied. Empty = shadow for all.
+pub const ENV_DESKTOP_MOUNT_IDENTITIES: &str = "AGENTGATEWAY_SAFEGUARDS_DESKTOP_MOUNT_IDENTITIES";
 
 pub const PROVIDER_TYPESAFE: &str = "typesafe";
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_millis(30_000);
@@ -133,6 +137,8 @@ pub struct SafeguardsConfig {
 	/// closed); `*` admits every authenticated principal. An unauthenticated
 	/// request never matches.
 	pub identities: Vec<String>,
+	/// See `ENV_DESKTOP_MOUNT_IDENTITIES`.
+	pub desktop_mount_identities: Vec<String>,
 	pub max_concurrency: usize,
 	pub long_context: bool,
 	pub api_key: Option<SecretString>,
@@ -149,6 +155,7 @@ impl Default for SafeguardsConfig {
 			timeout: DEFAULT_TIMEOUT,
 			routes: Vec::new(),
 			identities: Vec::new(),
+			desktop_mount_identities: Vec::new(),
 			max_concurrency: DEFAULT_MAX_CONCURRENCY,
 			long_context: false,
 			api_key: None,
@@ -167,6 +174,10 @@ impl std::fmt::Debug for SafeguardsConfig {
 			.field("timeout", &self.timeout)
 			.field("routes", &self.routes)
 			.field("identities", &self.identities.len())
+			.field(
+				"desktop_mount_identities",
+				&self.desktop_mount_identities.len(),
+			)
 			.field("max_concurrency", &self.max_concurrency)
 			.field("long_context", &self.long_context)
 			.field("api_key", &self.api_key.as_ref().map(|_| "[configured]"))
@@ -226,6 +237,9 @@ impl SafeguardsConfig {
 		}
 		if let Some(raw) = var(ENV_IDENTITIES) {
 			cfg.identities = split_list(&raw);
+		}
+		if let Some(raw) = var(ENV_DESKTOP_MOUNT_IDENTITIES) {
+			cfg.desktop_mount_identities = split_list(&raw);
 		}
 		if let Some(raw) = var(ENV_MAX_CONCURRENCY) {
 			match raw.trim().parse::<usize>() {
@@ -312,13 +326,13 @@ impl SafeguardsConfig {
 	/// (or any authenticated principal when the list contains `*`) matches. An
 	/// empty list or a missing identity never matches.
 	pub fn identity_allowed(&self, identity: Option<&str>) -> bool {
-		let Some(id) = identity.map(str::trim).filter(|id| !id.is_empty()) else {
-			return false;
-		};
-		self
-			.identities
-			.iter()
-			.any(|allowed| allowed == IDENTITY_WILDCARD || allowed == id)
+		listed(&self.identities, identity)
+	}
+
+	/// Whether this principal is in the Desktop mount canary (aliases may be
+	/// applied, not just logged); same fail-closed matching as `identity_allowed`.
+	pub fn desktop_mounts_eligible(&self, identity: Option<&str>) -> bool {
+		listed(&self.desktop_mount_identities, identity)
 	}
 
 	pub fn typesafe_config(&self) -> Option<TypeSafeConfig> {
@@ -334,6 +348,47 @@ impl SafeguardsConfig {
 			long_context: self.long_context,
 		})
 	}
+}
+
+/// Outcome of the Desktop mount fold for one request: `result` is the
+/// mapping label, `eligible` the canary membership, `applied` whether the
+/// request's classifier context was actually changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DesktopMounts {
+	pub result: &'static str,
+	pub eligible: bool,
+	pub applied: bool,
+}
+
+/// Fold Desktop's mount aliases into `context` for canary principals only;
+/// for everyone else the mapping is computed on a copy and only reported.
+pub fn fold_desktop_mounts_for(
+	config: &SafeguardsConfig,
+	identity: Option<&str>,
+	context: &mut Value,
+	system_text: &str,
+) -> DesktopMounts {
+	let eligible = config.desktop_mounts_eligible(identity);
+	let mut folded = context.clone();
+	let result = agent_llm::types::safeguards::fold_desktop_mount_aliases(&mut folded, system_text);
+	let applied = eligible && result == "applied";
+	if applied {
+		*context = folded;
+	}
+	DesktopMounts {
+		result,
+		eligible,
+		applied,
+	}
+}
+
+fn listed(list: &[String], identity: Option<&str>) -> bool {
+	let Some(id) = identity.map(str::trim).filter(|id| !id.is_empty()) else {
+		return false;
+	};
+	list
+		.iter()
+		.any(|allowed| allowed == IDENTITY_WILDCARD || allowed == id)
 }
 
 fn split_list(raw: &str) -> Vec<String> {
@@ -768,6 +823,8 @@ struct EvalSummary {
 	output_tokens: u64,
 	max_latency_ms: u128,
 	unsupported: bool,
+	/// Verdict count per static rule label (`Verdict::reason`).
+	reasons: BTreeMap<&'static str, usize>,
 }
 
 /// Evaluate the tool uses of one response. Always returns protocol-conformant
@@ -830,6 +887,7 @@ pub async fn evaluate(
 				match policy::pre_decide(&review) {
 					PreDecision::MandatoryDeny { rule, explanation } => {
 						summary.mandatory_denials += 1;
+						*summary.reasons.entry("mandatory").or_default() += 1;
 						info!(
 							safeguards.mandatory_rule = rule,
 							"safeguards mandatory denial"
@@ -838,6 +896,7 @@ pub async fn evaluate(
 					},
 					PreDecision::FastPathSafe { .. } => {
 						summary.fast_path += 1;
+						*summary.reasons.entry("fast_path").or_default() += 1;
 						verdicts.insert(id.clone(), Verdict::Safe);
 					},
 					PreDecision::AskClassifier { floor } => to_classify.push((index, floor)),
@@ -926,7 +985,9 @@ pub async fn evaluate(
 					summary.input_tokens += outcome.response.usage.input_tokens;
 					summary.output_tokens += outcome.response.usage.output_tokens;
 					summary.max_latency_ms = summary.max_latency_ms.max(outcome.latency.as_millis());
-					verdicts.insert(id, policy::combine(&outcome.response.answers, floor));
+					let (verdict, reason) = policy::combine_with_reason(&outcome.response.answers, floor);
+					*summary.reasons.entry(reason).or_default() += 1;
+					verdicts.insert(id, verdict);
 				},
 				Err(error) => {
 					summary.classifier_errors += 1;
@@ -1122,6 +1183,12 @@ fn log_summary(
 		safeguards.input_tokens = summary.input_tokens,
 		safeguards.output_tokens = summary.output_tokens,
 		safeguards.max_latency_ms = summary.max_latency_ms as u64,
+		safeguards.reasons = %summary
+			.reasons
+			.iter()
+			.map(|(reason, n)| format!("{reason}={n}"))
+			.collect::<Vec<_>>()
+			.join(","),
 		safeguards.transcript_truncated = plan.transcript_truncated,
 		safeguards.trace_id = ctx.trace_id.as_deref().unwrap_or(""),
 		safeguards.identity = ctx.identity.as_deref().unwrap_or(""),

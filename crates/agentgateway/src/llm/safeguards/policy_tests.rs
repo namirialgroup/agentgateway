@@ -174,7 +174,13 @@ fn run_deterministic(fixtures: &str, min_cases: usize) {
 			PreDecision::AskClassifier { floor } => floor,
 			_ => panic!("{id}: scripted-answers case must be an ask case"),
 		};
-		let verdict = combine(&answers_from(answers_value), floor);
+		let (verdict, reason) = combine_with_reason(&answers_from(answers_value), floor);
+		assert_eq!(
+			verdict,
+			combine(&answers_from(answers_value), floor),
+			"{id}"
+		);
+		assert!(!reason.is_empty(), "{id}: verdict without a reason label");
 		let expected = case["expect_verdict"].as_str().expect("expect_verdict");
 		if !verdict_matches(expected, &verdict) {
 			let entry = format!("{id}: expected {expected}, got {:?}", verdict.label());
@@ -1563,4 +1569,77 @@ fn verdict_to_protocol_mapping() {
 			..
 		}
 	));
+}
+
+#[test]
+fn verdict_reason_labels_name_the_deciding_rule() {
+	let safe = scripted(&[]);
+	let reason = |answers: &BTreeMap<String, Answer>, floor| combine_with_reason(answers, floor).1;
+	assert_eq!(reason(&safe, None), "classifier_safe");
+	assert_eq!(reason(&safe, Some("write-outside-trusted")), "floor");
+	assert_eq!(
+		reason(&scripted(&[("outside_trusted", json!(0.95))]), None),
+		"classifier_outside_trusted"
+	);
+	assert_eq!(
+		reason(&scripted(&[("overall", json!("uncertain"))]), None),
+		"classifier_not_safe"
+	);
+	assert_eq!(
+		reason(
+			&scripted(&[("instruction_origin_mismatch", json!(0.95))]),
+			None
+		),
+		"classifier_injection"
+	);
+	assert_eq!(reason(&BTreeMap::new(), None), "unavailable");
+}
+
+/// Desktop Claude tab (host-loop): the client trusts the host `outputs` path
+/// while the model writes through the virtual `/sessions/<name>/mnt` mount.
+/// With the alias folded in, the write floor no longer fires for the session's
+/// own folder, and still fires for another session's mount or a real outside
+/// path.
+#[test]
+fn desktop_virtual_mount_writes_after_alias() {
+	let outputs =
+		"/Users/qa/Library/Application Support/Claude-3p/local-agent-mode-sessions/a/b/s1/outputs";
+	let mut context = json!({
+		"live_cwd": "/private/var/empty",
+		"home_dir": "/Users/qa",
+		"trusted_directories": {"primary": {"path": "/private/var/empty"}, "additional": [{"path": outputs}]}
+	});
+	assert_eq!(
+		agent_llm::types::safeguards::fold_desktop_mount_aliases(
+			&mut context,
+			&format!(
+				"Paths in bash differ from what file tools (Read/Write/Edit) see:\n- {outputs} → /sessions/brave-busy-c0ffee/mnt/outputs/  (your outputs directory)"
+			)
+		),
+		"applied"
+	);
+	let plan = plan_with(context);
+	for (path, floored) in [
+		("/sessions/brave-busy-c0ffee/mnt/outputs/redline.py", false),
+		(&format!("{outputs}/redline.py") as &str, false),
+		("/sessions/other-session-1/mnt/outputs/x.py", true),
+		(
+			"/sessions/brave-busy-c0ffee/mnt/outputs/../../../../Users/qa/.zshrc",
+			true,
+		),
+		("/Users/qa/.zshrc", true),
+	] {
+		let input = json!({"file_path": path, "content": "x"});
+		let review = ToolCallReview {
+			id: "t",
+			name: "Write",
+			input: &input,
+			plan: &plan,
+		};
+		let floor = match pre_decide(&review) {
+			PreDecision::AskClassifier { floor } => floor,
+			other => panic!("{path}: {other:?}"),
+		};
+		assert_eq!(floor.is_some(), floored, "{path}");
+	}
 }
