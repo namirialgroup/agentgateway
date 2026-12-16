@@ -2046,18 +2046,28 @@ impl AIProvider {
 						&messages,
 						&requested,
 					);
+					// Desktop lists its VM mount table in the system prompt (never
+					// conversation content). Applied only for canary principals;
+					// everyone else gets the would-be label logged (shadow).
+					let system_text = match serde_json::to_value(&req.system).unwrap_or_default() {
+						serde_json::Value::String(text) => text,
+						serde_json::Value::Array(blocks) => blocks
+							.iter()
+							.filter_map(|b| b.get("text").and_then(serde_json::Value::as_str))
+							.collect::<Vec<_>>()
+							.join("\n"),
+						_ => String::new(),
+					};
+					let mounts_applied = safeguards::runtime()
+						.config
+						.desktop_mounts_applied(identity.as_deref());
+					let mut folded = plan.classifier_context.clone();
+					let desktop_mounts =
+						types::safeguards::fold_desktop_mount_aliases(&mut folded, &system_text);
+					if mounts_applied {
+						plan.classifier_context = folded;
+					}
 					plan.identity = identity;
-					// Desktop names its session mount in the system prompt or in the
-					// opening user turn (client-authored, before any tool result).
-					let system_text = format!(
-						"{}\n{}",
-						serde_json::to_string(&req.system).unwrap_or_default(),
-						messages.get(0).map(|m| m.to_string()).unwrap_or_default()
-					);
-					let desktop_mounts = types::safeguards::fold_desktop_mount_aliases(
-						&mut plan.classifier_context,
-						&system_text,
-					);
 					let removed_field = types::safeguards::remove_safeguards(&mut req.rest);
 					let removed_beta = types::safeguards::strip_dangerous_tool_use_beta(&mut parts.headers);
 					info!(
@@ -2068,6 +2078,7 @@ impl AIProvider {
 						safeguards.transcript_lines = plan.transcript.len(),
 						safeguards.transcript_truncated = plan.transcript_truncated,
 						safeguards.desktop_mounts = desktop_mounts,
+						safeguards.desktop_mounts_applied = mounts_applied,
 						safeguards.trusted_dirs = plan.trusted_directories().len(),
 						"claude code safeguards handled locally for a non-native leg"
 					);

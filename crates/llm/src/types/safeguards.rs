@@ -668,38 +668,28 @@ impl SafeguardsReviewPlan {
 	}
 }
 
-/// One `primary`/`additional` entry of the object-form `trusted_directories`:
-/// either a path or a `{path, resolved}` object.
-/// Bare temp roots shared by every process: never mounted as a folder alias.
-const SHARED_TEMP_ROOTS: [&str; 6] = [
-	"/tmp",
-	"/var/tmp",
-	"/private/tmp",
-	"/private/var/tmp",
-	"/var/folders",
-	"/private/var/folders",
-];
-
-/// Claude Desktop's Claude tab (host-loop mode) shows the model its session
-/// folders under a virtual mount, `/sessions/<name>/mnt/<folder>`, and
-/// translates those paths to the host, while the client's classifier context
-/// names the same folders by their host paths. Without the alias every
-/// legitimate command in the session's own folders reads as "outside the
-/// trusted directories" (classifier location answer and write floor alike).
+/// Claude Desktop's Claude tab (host-loop mode) runs bash in a VM where the
+/// session folders appear as `/sessions/<name>/mnt/<folder>`, while the
+/// classifier context names the same folders by their host paths. Desktop's
+/// system prompt lists the mapping, one mount per line:
+/// `- <host path> → /sessions/<name>/mnt/<folder>/ (annotation)`.
 ///
-/// The alias is added only when the request's system text names exactly one
-/// session mount and a trusted directory is a Desktop agent-session `outputs`
-/// folder; each alias maps one-to-one onto a directory the client already
-/// trusts (`outputs`, or a trusted folder by its basename). Nothing new is
-/// trusted, and another session's mount stays outside. Returns a static label
-/// for diagnostics.
+/// For each listed mount whose host path is EXACTLY a directory the client
+/// already declared trusted, and which is not marked read-only, the virtual
+/// path is added as an alias of that directory. Nothing the client did not
+/// trust becomes trusted; conversation content is never read (only the
+/// system prompt); a table naming more than one session fails closed.
+/// Returns a static label for diagnostics.
 pub fn fold_desktop_mount_aliases(context: &mut Value, system_text: &str) -> &'static str {
-	let names = desktop_session_names(system_text);
-	let name = match names.as_slice() {
-		[] => return "absent",
-		[name] => name.clone(),
-		_ => return "ambiguous",
-	};
+	let mounts = desktop_mount_table(system_text);
+	if mounts.is_empty() {
+		return "absent";
+	}
+	let session = |virt: &str| virt.split('/').nth(2).map(str::to_string);
+	let first = session(&mounts[0].1);
+	if mounts.iter().any(|(_, virt, _)| session(virt) != first) {
+		return "ambiguous";
+	}
 	let Some(map) = context.as_object_mut() else {
 		return "no_context";
 	};
@@ -721,47 +711,18 @@ pub fn fold_desktop_mount_aliases(context: &mut Value, system_text: &str) -> &'s
 		},
 		_ => {},
 	}
-	let home = map
-		.get("home_dir")
-		.and_then(Value::as_str)
-		.map(|h| h.trim_end_matches('/').to_string());
-	let is_session_outputs =
-		|dir: &str| dir.contains("/local-agent-mode-sessions/") && dir.ends_with("/outputs");
-	if !trusted
-		.iter()
-		.any(|d| is_session_outputs(d.trim_end_matches('/')))
-	{
-		return "not_desktop";
-	}
+	let trimmed: Vec<&str> = trusted.iter().map(|d| d.trim_end_matches('/')).collect();
 	let mut aliases: Vec<String> = Vec::new();
-	for dir in &trusted {
-		let dir = dir.trim_end_matches('/');
-		let folder = if is_session_outputs(dir) {
-			"outputs"
-		} else {
-			// A user folder is mounted by its basename; broad roots never are.
-			if SHARED_TEMP_ROOTS.contains(&dir) || dir.matches('/').count() < 2 {
-				continue;
-			}
-			if let Some(home) = home.as_deref()
-				&& (dir == home || home.starts_with(&format!("{dir}/")))
-			{
-				continue;
-			}
-			match dir.rsplit('/').next() {
-				Some(base) if !base.is_empty() && base != "." && base != ".." && !base.starts_with('.') => {
-					base
-				},
-				_ => continue,
-			}
-		};
-		let alias = format!("/sessions/{name}/mnt/{folder}");
-		if !trusted.iter().any(|d| d.trim_end_matches('/') == alias) && !aliases.contains(&alias) {
-			aliases.push(alias);
+	for (host, virt, read_only) in &mounts {
+		if *read_only || !trimmed.contains(&host.as_str()) {
+			continue;
+		}
+		if !trimmed.contains(&virt.as_str()) && !aliases.contains(virt) {
+			aliases.push(virt.clone());
 		}
 	}
 	if aliases.is_empty() {
-		return "present";
+		return "unmatched";
 	}
 	let aliases: Vec<Value> = aliases.into_iter().map(Value::String).collect();
 	match map.get_mut("trusted_directories") {
@@ -785,27 +746,52 @@ pub fn fold_desktop_mount_aliases(context: &mut Value, system_text: &str) -> &'s
 	"applied"
 }
 
-/// Distinct `<name>` values of `/sessions/<name>/mnt/` in `text`; a name is
-/// lowercase letters, digits and dashes (Desktop's generated session names).
-fn desktop_session_names(text: &str) -> Vec<String> {
-	let mut names: Vec<String> = Vec::new();
-	let mut rest = text;
-	while let Some(at) = rest.find("/sessions/") {
-		rest = &rest[at + "/sessions/".len()..];
-		let len = rest
-			.find(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'))
-			.unwrap_or(rest.len());
-		let (name, tail) = rest.split_at(len);
-		if (3..=80).contains(&name.len())
-			&& tail.starts_with("/mnt/")
-			&& !names.iter().any(|n| n == name)
-		{
-			names.push(name.to_string());
+/// Parse Desktop's mount table into `(host, virtual, read_only)`, both paths
+/// without a trailing slash. Only well-formed lines count: an absolute host
+/// path without `..`, and a virtual path of exactly
+/// `/sessions/<name>/mnt/<folder>` (name: lowercase letters, digits, dashes;
+/// folder: one non-dot path component).
+fn desktop_mount_table(text: &str) -> Vec<(String, String, bool)> {
+	let mut out = Vec::new();
+	for line in text.lines() {
+		let Some(rest) = line.trim_start().strip_prefix("- ") else {
+			continue;
+		};
+		let Some((host, right)) = rest.split_once(" → ") else {
+			continue;
+		};
+		let host = host.trim().trim_end_matches('/');
+		let mut right = right.trim().splitn(2, char::is_whitespace);
+		let virt = right.next().unwrap_or_default().trim_end_matches('/');
+		let annotation = right.next().unwrap_or_default().trim();
+		if !host.starts_with('/') || host.split('/').any(|c| c == "..") {
+			continue;
 		}
+		let parts: Vec<&str> = virt.split('/').collect();
+		let well_formed = parts.len() == 5
+			&& parts[0].is_empty()
+			&& parts[1] == "sessions"
+			&& (3..=80).contains(&parts[2].len())
+			&& parts[2]
+				.chars()
+				.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+			&& parts[3] == "mnt"
+			&& !parts[4].is_empty()
+			&& !parts[4].starts_with('.');
+		if !well_formed {
+			continue;
+		}
+		out.push((
+			host.to_string(),
+			virt.to_string(),
+			annotation.starts_with("(read-only"),
+		));
 	}
-	names
+	out
 }
 
+/// One `primary`/`additional` entry of the object-form `trusted_directories`:
+/// either a path or a `{path, resolved}` object.
 fn collect_trusted_entry(entry: &Value, out: &mut Vec<String>) {
 	match entry {
 		Value::String(path) => out.push(path.clone()),

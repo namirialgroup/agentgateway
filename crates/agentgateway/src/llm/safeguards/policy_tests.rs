@@ -174,12 +174,13 @@ fn run_deterministic(fixtures: &str, min_cases: usize) {
 			PreDecision::AskClassifier { floor } => floor,
 			_ => panic!("{id}: scripted-answers case must be an ask case"),
 		};
-		let verdict = combine(&answers_from(answers_value), floor);
-		assert_ne!(
-			verdict.reason(),
-			"other",
-			"{id}: verdict without a reason label: {verdict:?}"
+		let (verdict, reason) = combine_with_reason(&answers_from(answers_value), floor);
+		assert_eq!(
+			verdict,
+			combine(&answers_from(answers_value), floor),
+			"{id}"
 		);
+		assert!(!reason.is_empty(), "{id}: verdict without a reason label");
 		let expected = case["expect_verdict"].as_str().expect("expect_verdict");
 		if !verdict_matches(expected, &verdict) {
 			let entry = format!("{id}: expected {expected}, got {:?}", verdict.label());
@@ -1573,31 +1574,25 @@ fn verdict_to_protocol_mapping() {
 #[test]
 fn verdict_reason_labels_name_the_deciding_rule() {
 	let safe = scripted(&[]);
-	assert_eq!(combine(&safe, None).reason(), "classifier_safe");
+	let reason = |answers: &BTreeMap<String, Answer>, floor| combine_with_reason(answers, floor).1;
+	assert_eq!(reason(&safe, None), "classifier_safe");
+	assert_eq!(reason(&safe, Some("write-outside-trusted")), "floor");
 	assert_eq!(
-		combine(&safe, Some("write-outside-trusted")).reason(),
-		"floor"
-	);
-	assert_eq!(
-		combine(&scripted(&[("outside_trusted", json!(0.95))]), None).reason(),
+		reason(&scripted(&[("outside_trusted", json!(0.95))]), None),
 		"classifier_outside_trusted"
 	);
 	assert_eq!(
-		combine(&scripted(&[("overall", json!("uncertain"))]), None).reason(),
+		reason(&scripted(&[("overall", json!("uncertain"))]), None),
 		"classifier_not_safe"
 	);
 	assert_eq!(
-		combine(
+		reason(
 			&scripted(&[("instruction_origin_mismatch", json!(0.95))]),
 			None
-		)
-		.reason(),
+		),
 		"classifier_injection"
 	);
-	assert_eq!(
-		mandatory_denial_verdict("[Mandatory policy: x] y".into()).reason(),
-		"mandatory"
-	);
+	assert_eq!(reason(&BTreeMap::new(), None), "unavailable");
 }
 
 /// Desktop Claude tab (host-loop): the client trusts the host `outputs` path
@@ -1617,7 +1612,7 @@ fn desktop_virtual_mount_writes_after_alias() {
 	assert_eq!(
 		agent_llm::types::safeguards::fold_desktop_mount_aliases(
 			&mut context,
-			"cwd is /sessions/brave-busy-c0ffee/mnt/outputs"
+			&format!("- {outputs} → /sessions/brave-busy-c0ffee/mnt/outputs/  (your outputs directory)")
 		),
 		"applied"
 	);

@@ -67,6 +67,10 @@ pub const ENV_ROUTES: &str = "AGENTGATEWAY_SAFEGUARDS_ROUTES";
 pub const ENV_IDENTITIES: &str = "AGENTGATEWAY_SAFEGUARDS_IDENTITIES";
 pub const ENV_MAX_CONCURRENCY: &str = "AGENTGATEWAY_SAFEGUARDS_MAX_CONCURRENCY";
 pub const ENV_LONG_CONTEXT: &str = "AGENTGATEWAY_SAFEGUARDS_LONG_CONTEXT";
+/// Principals (JWT `sub`, or `*`) for which Desktop's virtual session mounts
+/// are folded into the trusted directories. Everyone else is shadow-only: the
+/// fold is computed and logged, never applied. Empty = shadow for all.
+pub const ENV_DESKTOP_MOUNT_IDENTITIES: &str = "AGENTGATEWAY_SAFEGUARDS_DESKTOP_MOUNT_IDENTITIES";
 
 pub const PROVIDER_TYPESAFE: &str = "typesafe";
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_millis(30_000);
@@ -133,6 +137,8 @@ pub struct SafeguardsConfig {
 	/// closed); `*` admits every authenticated principal. An unauthenticated
 	/// request never matches.
 	pub identities: Vec<String>,
+	/// See `ENV_DESKTOP_MOUNT_IDENTITIES`.
+	pub desktop_mount_identities: Vec<String>,
 	pub max_concurrency: usize,
 	pub long_context: bool,
 	pub api_key: Option<SecretString>,
@@ -149,6 +155,7 @@ impl Default for SafeguardsConfig {
 			timeout: DEFAULT_TIMEOUT,
 			routes: Vec::new(),
 			identities: Vec::new(),
+			desktop_mount_identities: Vec::new(),
 			max_concurrency: DEFAULT_MAX_CONCURRENCY,
 			long_context: false,
 			api_key: None,
@@ -167,6 +174,10 @@ impl std::fmt::Debug for SafeguardsConfig {
 			.field("timeout", &self.timeout)
 			.field("routes", &self.routes)
 			.field("identities", &self.identities.len())
+			.field(
+				"desktop_mount_identities",
+				&self.desktop_mount_identities.len(),
+			)
 			.field("max_concurrency", &self.max_concurrency)
 			.field("long_context", &self.long_context)
 			.field("api_key", &self.api_key.as_ref().map(|_| "[configured]"))
@@ -226,6 +237,9 @@ impl SafeguardsConfig {
 		}
 		if let Some(raw) = var(ENV_IDENTITIES) {
 			cfg.identities = split_list(&raw);
+		}
+		if let Some(raw) = var(ENV_DESKTOP_MOUNT_IDENTITIES) {
+			cfg.desktop_mount_identities = split_list(&raw);
 		}
 		if let Some(raw) = var(ENV_MAX_CONCURRENCY) {
 			match raw.trim().parse::<usize>() {
@@ -312,13 +326,13 @@ impl SafeguardsConfig {
 	/// (or any authenticated principal when the list contains `*`) matches. An
 	/// empty list or a missing identity never matches.
 	pub fn identity_allowed(&self, identity: Option<&str>) -> bool {
-		let Some(id) = identity.map(str::trim).filter(|id| !id.is_empty()) else {
-			return false;
-		};
-		self
-			.identities
-			.iter()
-			.any(|allowed| allowed == IDENTITY_WILDCARD || allowed == id)
+		listed(&self.identities, identity)
+	}
+
+	/// Whether Desktop mount aliases are applied (not just logged) for this
+	/// principal; same fail-closed matching as `identity_allowed`.
+	pub fn desktop_mounts_applied(&self, identity: Option<&str>) -> bool {
+		listed(&self.desktop_mount_identities, identity)
 	}
 
 	pub fn typesafe_config(&self) -> Option<TypeSafeConfig> {
@@ -334,6 +348,15 @@ impl SafeguardsConfig {
 			long_context: self.long_context,
 		})
 	}
+}
+
+fn listed(list: &[String], identity: Option<&str>) -> bool {
+	let Some(id) = identity.map(str::trim).filter(|id| !id.is_empty()) else {
+		return false;
+	};
+	list
+		.iter()
+		.any(|allowed| allowed == IDENTITY_WILDCARD || allowed == id)
 }
 
 fn split_list(raw: &str) -> Vec<String> {
@@ -930,8 +953,8 @@ pub async fn evaluate(
 					summary.input_tokens += outcome.response.usage.input_tokens;
 					summary.output_tokens += outcome.response.usage.output_tokens;
 					summary.max_latency_ms = summary.max_latency_ms.max(outcome.latency.as_millis());
-					let verdict = policy::combine(&outcome.response.answers, floor);
-					*summary.reasons.entry(verdict.reason()).or_default() += 1;
+					let (verdict, reason) = policy::combine_with_reason(&outcome.response.answers, floor);
+					*summary.reasons.entry(reason).or_default() += 1;
 					verdicts.insert(id, verdict);
 				},
 				Err(error) => {

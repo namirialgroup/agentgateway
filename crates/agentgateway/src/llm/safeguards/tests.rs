@@ -472,6 +472,23 @@ fn identity_allowlist_fails_closed() {
 	);
 }
 
+#[test]
+fn desktop_mount_canary_is_opt_in_per_principal() {
+	let (none, _) = SafeguardsConfig::from_lookup(|_| None);
+	assert!(
+		!none.desktop_mounts_applied(Some("user-pilot")),
+		"default is shadow for everyone"
+	);
+	let (canary, _) = SafeguardsConfig::from_lookup(|name| {
+		(name == ENV_DESKTOP_MOUNT_IDENTITIES).then(|| "user-pilot, other".to_string())
+	});
+	assert!(canary.desktop_mounts_applied(Some("user-pilot")));
+	assert!(!canary.desktop_mounts_applied(Some("user-else")));
+	assert!(!canary.desktop_mounts_applied(None));
+	// The canary list never widens who is classified.
+	assert!(!canary.identity_allowed(Some("user-pilot")));
+}
+
 /// C1: the identity is the `sub` of the *verified* JWT only (the `Claims`
 /// extension is inserted by the JWT policy after signature validation).
 #[test]

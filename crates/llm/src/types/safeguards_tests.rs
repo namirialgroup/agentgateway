@@ -512,53 +512,87 @@ fn trusted_of(context: &Value) -> Vec<String> {
 	plan.trusted_directories()
 }
 
+/// Desktop's mount table as rendered in its system prompt (synthetic paths).
+fn desktop_mount_table(session: &str) -> String {
+	format!(
+		"Paths in bash differ from what file tools (Read/Write/Edit) see:\n\
+- {DESKTOP_OUTPUTS} → /sessions/{session}/mnt/outputs/  (your outputs directory)\n\
+- /var/folders/x/T/claude-hostloop-plugins/p/skills → /sessions/{session}/mnt/.claude/skills/ (read-only)\n\
+- /Users/qa/Library/x/uploads → /sessions/{session}/mnt/uploads/ (read-only, copies of the attached files)\n\
+- /Users/qa/legal-pilot → /sessions/{session}/mnt/legal-pilot/\n\
+- /Users/qa/Documents/not-trusted → /sessions/{session}/mnt/not-trusted/\n"
+	)
+}
+
 #[test]
-fn desktop_mount_aliases_bind_own_session_only() {
-	let system = "Your files are in /sessions/brave-busy-coriabf3e8/mnt/outputs and skills in /sessions/brave-busy-coriabf3e8/mnt/.claude/skills.";
+fn desktop_mount_aliases_bind_listed_trusted_mounts_only() {
+	let system = desktop_mount_table("brave-busy-coriabf3e8");
 	let mut context = desktop_context();
-	assert_eq!(fold_desktop_mount_aliases(&mut context, system), "applied");
+	assert_eq!(fold_desktop_mount_aliases(&mut context, &system), "applied");
 	let trusted = trusted_of(&context);
 	assert!(trusted.contains(&"/sessions/brave-busy-coriabf3e8/mnt/outputs".to_string()));
 	assert!(trusted.contains(&"/sessions/brave-busy-coriabf3e8/mnt/legal-pilot".to_string()));
-	// Home and shared temp roots are never aliased, nor the hidden skills mount.
-	assert!(
-		!trusted
-			.iter()
-			.any(|d| d.ends_with("/mnt/qa") || d.ends_with("/mnt/tmp") || d.contains("/mnt/.claude"))
-	);
+	// Read-only mounts, hidden mounts and mounts whose host path the client
+	// did not trust are never aliased.
+	for absent in ["/mnt/uploads", "/mnt/.claude", "/mnt/not-trusted"] {
+		assert!(!trusted.iter().any(|d| d.ends_with(absent)), "{absent}");
+	}
 	// Idempotent: a second pass adds nothing.
 	let before = trusted.len();
-	assert_eq!(fold_desktop_mount_aliases(&mut context, system), "present");
+	assert_eq!(
+		fold_desktop_mount_aliases(&mut context, &system),
+		"unmatched"
+	);
 	assert_eq!(trusted_of(&context).len(), before);
 }
 
 #[test]
 fn desktop_mount_aliases_fail_closed() {
-	// No mount named, or two different sessions named: nothing changes.
+	let two_sessions = format!(
+		"{}- /Users/qa/legal-pilot → /sessions/other-session-1a/mnt/legal-pilot/\n",
+		desktop_mount_table("brave-busy-coriabf3e8")
+	);
 	for (system, label) in [
-		("no virtual paths here", "absent"),
+		// Prose mentioning a virtual path is not a mount table.
 		(
-			"/sessions/aaa-bbb/mnt/outputs and /sessions/ccc-ddd/mnt/outputs",
-			"ambiguous",
+			"Your files are in /sessions/brave-busy-x1/mnt/outputs".to_string(),
+			"absent",
 		),
-		("/sessions/UPPER/mnt/outputs", "absent"),
-		("/sessions/ab/mnt/outputs", "absent"),
+		(two_sessions, "ambiguous"),
+		// Malformed virtual paths: upper case, short name, nested or dot folder.
+		(
+			format!("- {DESKTOP_OUTPUTS} → /sessions/UPPER/mnt/outputs/"),
+			"absent",
+		),
+		(
+			format!("- {DESKTOP_OUTPUTS} → /sessions/ab/mnt/outputs/"),
+			"absent",
+		),
+		(
+			format!("- {DESKTOP_OUTPUTS} → /sessions/abc-1/mnt/a/b/"),
+			"absent",
+		),
+		(
+			format!("- {DESKTOP_OUTPUTS} → /sessions/abc-1/mnt/../"),
+			"absent",
+		),
+		// Host path traversal or a host path the client never trusted.
+		(
+			"- /Users/qa/legal-pilot/../.ssh → /sessions/abc-1/mnt/ssh/".to_string(),
+			"absent",
+		),
+		(
+			"- /Users/qa/.ssh → /sessions/abc-1/mnt/ssh/".to_string(),
+			"unmatched",
+		),
 	] {
 		let mut context = desktop_context();
 		let original = context.clone();
 		assert_eq!(
-			fold_desktop_mount_aliases(&mut context, system),
+			fold_desktop_mount_aliases(&mut context, &system),
 			label,
 			"{system}"
 		);
 		assert_eq!(context, original);
 	}
-	// Not a Desktop agent session (no session outputs dir trusted): no alias.
-	let mut context = json!({"live_cwd": "/work", "trusted_directories": ["/work"]});
-	let original = context.clone();
-	assert_eq!(
-		fold_desktop_mount_aliases(&mut context, "/sessions/brave-busy-x1/mnt/outputs"),
-		"not_desktop"
-	);
-	assert_eq!(context, original);
 }
