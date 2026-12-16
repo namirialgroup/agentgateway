@@ -498,8 +498,9 @@ fn desktop_mount_fold_changes_context_for_canary_only() {
 		"live_cwd": "/private/var/empty",
 		"trusted_directories": {"primary": {"path": "/private/var/empty"}, "additional": [{"path": outputs}]}
 	});
-	let system =
-		format!("- {outputs} → /sessions/brave-busy-c0ffee/mnt/outputs/  (your outputs directory)\n");
+	let system = format!(
+		"Paths in bash differ from what file tools (Read/Write/Edit) see:\n- {outputs} → /sessions/brave-busy-c0ffee/mnt/outputs/  (your outputs directory)\n"
+	);
 	let (config, _) = SafeguardsConfig::from_lookup(|name| {
 		(name == ENV_DESKTOP_MOUNT_IDENTITIES).then(|| "user-pilot".to_string())
 	});

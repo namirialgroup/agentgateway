@@ -526,7 +526,7 @@ fn desktop_mount_table(session: &str) -> String {
 
 /// Captured verbatim from Desktop 19.28495.1's system prompt in a synthetic
 /// session (username replaced).
-const REAL_DESKTOP_TABLE: &str = "Paths in bash differ from what file tools (Read/Write/Edit) see:\n- /Users/qa/Library/Application Support/Claude-3p/local-agent-mode-sessions/3879e58d/43d3da84/9712f94f/outputs → /sessions/brave-busy-coriabf3e8/mnt/outputs/  (your outputs directory)\n- /var/folders/fp/xb2d07kj1h7crjjjggh0_v2w0000gn/T/claude-hostloop-plugins/c1fb612c28377bb5/3879e58d-13a4-470d-ac47-723c29c23b58/skills → /sessions/brave-busy-coriabf3e8/mnt/.claude/skills/ (read-only)\n- /Users/qa/Library/Application Support/Claude-3p/local-agent-mode-sessions/3879e58d/43d3da84/9712f94f/uploads → /sessions/brave-busy-coriabf3e8/mnt/uploads/ (read-only, copies of the attached files; a connected folder has the current ones)\n\n";
+const REAL_DESKTOP_TABLE: &str = "Paths in bash differ from what file tools (Read/Write/Edit) see:\n- /Users/qa/Library/Application Support/Claude-3p/local-agent-mode-sessions/3879e58d/43d3da84/9712f94f/outputs → /sessions/brave-busy-coriabf3e8/mnt/outputs/  (your outputs directory)\n- /var/folders/fp/xb2d07kj1h7crjjjggh0_v2w0000gn/T/claude-hostloop-plugins/c1fb612c28377bb5/3879e58d-13a4-470d-ac47-723c29c23b58/skills → /sessions/brave-busy-coriabf3e8/mnt/.claude/skills/ (read-only)\n- /Users/qa/Library/Application Support/Claude-3p/local-agent-mode-sessions/3879e58d/43d3da84/9712f94f/uploads → /sessions/brave-busy-coriabf3e8/mnt/uploads/ (read-only, copies of the attached files; a connected folder has the current ones)\n";
 
 #[test]
 fn desktop_mount_aliases_real_table() {
@@ -578,8 +578,9 @@ fn desktop_mount_aliases_bind_listed_trusted_mounts_only() {
 #[test]
 fn desktop_mount_aliases_fail_closed() {
 	let table = desktop_mount_table("brave-busy-coriabf3e8");
+	let h = "Paths in bash differ from what file tools (Read/Write/Edit) see:";
 	let outputs =
-		format!("- {DESKTOP_OUTPUTS} → /sessions/abc-1/mnt/outputs/  (your outputs directory)");
+		format!("{h}\n- {DESKTOP_OUTPUTS} → /sessions/abc-1/mnt/outputs/  (your outputs directory)");
 	for (system, label) in [
 		// Prose mentioning a virtual path is not a mount table.
 		(
@@ -634,14 +635,43 @@ fn desktop_mount_aliases_fail_closed() {
 		),
 		// No trusted outputs mount: not this client's Desktop session, nothing aliased.
 		(
-			"- /Users/qa/legal-pilot → /sessions/abc-1/mnt/legal-pilot/".to_string(),
+			format!("{h}\n- /Users/qa/legal-pilot → /sessions/abc-1/mnt/legal-pilot/"),
 			"unmatched",
 		),
 		(
 			format!(
-				"- {DESKTOP_OUTPUTS} → /sessions/abc-1/mnt/outputs/\n- /Users/qa/legal-pilot → /sessions/abc-1/mnt/legal-pilot/"
+				"{h}\n- {DESKTOP_OUTPUTS} → /sessions/abc-1/mnt/outputs/\n- /Users/qa/legal-pilot → /sessions/abc-1/mnt/legal-pilot/"
 			),
 			"unmatched",
+		),
+		// Mount lines outside Desktop's header block (MCP instructions, appended
+		// prompts), a second header, a non-mount entry inside the block, or a
+		// huge list: the whole table is rejected.
+		(
+			format!("- {DESKTOP_OUTPUTS} → /sessions/abc-1/mnt/outputs/  (your outputs directory)"),
+			"malformed",
+		),
+		(
+			format!(
+				"{table}\nMCP server notes:\n- /Users/qa/legal-pilot → /sessions/brave-busy-coriabf3e8/mnt/x/\n"
+			),
+			"malformed",
+		),
+		(format!("{table}{h}\n"), "malformed"),
+		(
+			format!(
+				"{h}\n- not a mount\n- {DESKTOP_OUTPUTS} → /sessions/abc-1/mnt/outputs/  (your outputs directory)"
+			),
+			"malformed",
+		),
+		(
+			format!(
+				"{h}\n{}",
+				(0..40)
+					.map(|i| format!("- /h/a{i} → /sessions/abc-1/mnt/a{i}/\n"))
+					.collect::<String>()
+			),
+			"malformed",
 		),
 		// Real Desktop table (synthetic session, username redacted) plus a
 		// connected folder whose name has a space.

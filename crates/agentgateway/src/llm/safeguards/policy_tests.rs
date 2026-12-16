@@ -1612,7 +1612,9 @@ fn desktop_virtual_mount_writes_after_alias() {
 	assert_eq!(
 		agent_llm::types::safeguards::fold_desktop_mount_aliases(
 			&mut context,
-			&format!("- {outputs} → /sessions/brave-busy-c0ffee/mnt/outputs/  (your outputs directory)")
+			&format!(
+				"Paths in bash differ from what file tools (Read/Write/Edit) see:\n- {outputs} → /sessions/brave-busy-c0ffee/mnt/outputs/  (your outputs directory)"
+			)
 		),
 		"applied"
 	);

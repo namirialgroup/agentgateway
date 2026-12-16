@@ -774,24 +774,55 @@ struct Mount {
 	kind: MountKind,
 }
 
-/// Parse Desktop's mount table. A mount line is any `- … → /sessions/…` line;
-/// every mount line must be well formed, all must name one session, and no
-/// host or virtual path may appear twice — otherwise the whole table is
-/// rejected (`malformed`, `ambiguous`, `conflict`).
+/// Desktop's header line, immediately followed by the mount list.
+const DESKTOP_MOUNT_HEADER: &str = "Paths in bash differ from what file tools";
+/// Desktop emits 3-4 mounts plus connected folders; anything larger is not its table.
+const MAX_DESKTOP_MOUNTS: usize = 32;
+
+/// A `- … → /sessions/…` line, wherever it appears.
+fn mount_like(line: &str) -> Option<(&str, &str)> {
+	let rest = line.trim_start().strip_prefix("- ")?;
+	let (host, right) = rest.split_once(" → ")?;
+	let right = right.trim();
+	right.starts_with("/sessions/").then_some((host, right))
+}
+
+/// Parse Desktop's mount table: the contiguous `- ` list right after the one
+/// `DESKTOP_MOUNT_HEADER` line. A mount-like line anywhere else (e.g. MCP
+/// instructions or an appended system prompt), a second header, more than
+/// `MAX_DESKTOP_MOUNTS` lines, a malformed line, two session names or a host
+/// or virtual path listed twice rejects the whole table (`malformed`,
+/// `ambiguous`, `conflict`).
 fn desktop_mount_table(text: &str) -> Result<Vec<Mount>, &'static str> {
+	let lines: Vec<&str> = text.lines().collect();
+	let headers: Vec<usize> = (0..lines.len())
+		.filter(|&i| lines[i].starts_with(DESKTOP_MOUNT_HEADER))
+		.collect();
+	let block = match headers.as_slice() {
+		[] => 0..0,
+		[h] => {
+			let start = h + 1;
+			let len = lines[start..]
+				.iter()
+				.take_while(|l| l.starts_with("- "))
+				.count();
+			start..start + len
+		},
+		_ => return Err("malformed"),
+	};
+	if (0..lines.len()).any(|i| !block.contains(&i) && mount_like(lines[i]).is_some()) {
+		return Err("malformed");
+	}
+	if block.len() > MAX_DESKTOP_MOUNTS {
+		return Err("malformed");
+	}
 	let mut out: Vec<Mount> = Vec::new();
 	let mut session: Option<&str> = None;
-	for line in text.lines() {
-		let Some(rest) = line.trim_start().strip_prefix("- ") else {
-			continue;
+	for line in &lines[block] {
+		let Some((host, right)) = mount_like(line) else {
+			// A listed entry that is not a VM mount is not Desktop's table.
+			return Err("malformed");
 		};
-		let Some((host, right)) = rest.split_once(" → ") else {
-			continue;
-		};
-		let right = right.trim();
-		if !right.starts_with("/sessions/") {
-			continue;
-		}
 		let host = host.trim().trim_end_matches('/');
 		// The annotation is a trailing `(...)`; folder names may contain spaces.
 		let (virt, annotation) = match right.rfind('(') {
