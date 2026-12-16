@@ -2047,6 +2047,17 @@ impl AIProvider {
 						&requested,
 					);
 					plan.identity = identity;
+					// Desktop names its session mount in the system prompt or in the
+					// opening user turn (client-authored, before any tool result).
+					let system_text = format!(
+						"{}\n{}",
+						serde_json::to_string(&req.system).unwrap_or_default(),
+						messages.get(0).map(|m| m.to_string()).unwrap_or_default()
+					);
+					let desktop_mounts = types::safeguards::fold_desktop_mount_aliases(
+						&mut plan.classifier_context,
+						&system_text,
+					);
 					let removed_field = types::safeguards::remove_safeguards(&mut req.rest);
 					let removed_beta = types::safeguards::strip_dangerous_tool_use_beta(&mut parts.headers);
 					info!(
@@ -2056,6 +2067,8 @@ impl AIProvider {
 						safeguards.removed_beta = removed_beta,
 						safeguards.transcript_lines = plan.transcript.len(),
 						safeguards.transcript_truncated = plan.transcript_truncated,
+						safeguards.desktop_mounts = desktop_mounts,
+						safeguards.trusted_dirs = plan.trusted_directories().len(),
 						"claude code safeguards handled locally for a non-native leg"
 					);
 					Some(Arc::new(plan))

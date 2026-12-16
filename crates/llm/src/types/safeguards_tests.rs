@@ -481,3 +481,84 @@ fn clipping_respects_char_boundaries() {
 	assert!(out.ends_with(" [truncated]"));
 	assert_eq!(clipped("short", 10), "short");
 }
+
+const DESKTOP_OUTPUTS: &str =
+	"/Users/qa/Library/Application Support/Claude-3p/local-agent-mode-sessions/a/b/9712f94f/outputs";
+
+fn desktop_context() -> Value {
+	json!({
+		"live_cwd": "/private/var/empty",
+		"home_dir": "/Users/qa",
+		"trusted_directories": {
+			"primary": {"path": "/private/var/empty", "resolved": ["/private/var/empty"]},
+			"additional": [
+				{"path": DESKTOP_OUTPUTS, "resolved": [DESKTOP_OUTPUTS]},
+				{"path": "/Users/qa/legal-pilot"},
+				{"path": "/Users/qa"},
+				{"path": "/tmp"}
+			]
+		}
+	})
+}
+
+fn trusted_of(context: &Value) -> Vec<String> {
+	let plan = SafeguardsReviewPlan {
+		request_model: "m".into(),
+		identity: None,
+		classifier_context: context.clone(),
+		transcript: Vec::new(),
+		transcript_truncated: false,
+	};
+	plan.trusted_directories()
+}
+
+#[test]
+fn desktop_mount_aliases_bind_own_session_only() {
+	let system = "Your files are in /sessions/brave-busy-coriabf3e8/mnt/outputs and skills in /sessions/brave-busy-coriabf3e8/mnt/.claude/skills.";
+	let mut context = desktop_context();
+	assert_eq!(fold_desktop_mount_aliases(&mut context, system), "applied");
+	let trusted = trusted_of(&context);
+	assert!(trusted.contains(&"/sessions/brave-busy-coriabf3e8/mnt/outputs".to_string()));
+	assert!(trusted.contains(&"/sessions/brave-busy-coriabf3e8/mnt/legal-pilot".to_string()));
+	// Home and shared temp roots are never aliased, nor the hidden skills mount.
+	assert!(
+		!trusted
+			.iter()
+			.any(|d| d.ends_with("/mnt/qa") || d.ends_with("/mnt/tmp") || d.contains("/mnt/.claude"))
+	);
+	// Idempotent: a second pass adds nothing.
+	let before = trusted.len();
+	assert_eq!(fold_desktop_mount_aliases(&mut context, system), "present");
+	assert_eq!(trusted_of(&context).len(), before);
+}
+
+#[test]
+fn desktop_mount_aliases_fail_closed() {
+	// No mount named, or two different sessions named: nothing changes.
+	for (system, label) in [
+		("no virtual paths here", "absent"),
+		(
+			"/sessions/aaa-bbb/mnt/outputs and /sessions/ccc-ddd/mnt/outputs",
+			"ambiguous",
+		),
+		("/sessions/UPPER/mnt/outputs", "absent"),
+		("/sessions/ab/mnt/outputs", "absent"),
+	] {
+		let mut context = desktop_context();
+		let original = context.clone();
+		assert_eq!(
+			fold_desktop_mount_aliases(&mut context, system),
+			label,
+			"{system}"
+		);
+		assert_eq!(context, original);
+	}
+	// Not a Desktop agent session (no session outputs dir trusted): no alias.
+	let mut context = json!({"live_cwd": "/work", "trusted_directories": ["/work"]});
+	let original = context.clone();
+	assert_eq!(
+		fold_desktop_mount_aliases(&mut context, "/sessions/brave-busy-x1/mnt/outputs"),
+		"not_desktop"
+	);
+	assert_eq!(context, original);
+}

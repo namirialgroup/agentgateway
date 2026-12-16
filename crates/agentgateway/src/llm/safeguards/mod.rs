@@ -768,6 +768,8 @@ struct EvalSummary {
 	output_tokens: u64,
 	max_latency_ms: u128,
 	unsupported: bool,
+	/// Verdict count per static rule label (`Verdict::reason`).
+	reasons: BTreeMap<&'static str, usize>,
 }
 
 /// Evaluate the tool uses of one response. Always returns protocol-conformant
@@ -830,6 +832,7 @@ pub async fn evaluate(
 				match policy::pre_decide(&review) {
 					PreDecision::MandatoryDeny { rule, explanation } => {
 						summary.mandatory_denials += 1;
+						*summary.reasons.entry("mandatory").or_default() += 1;
 						info!(
 							safeguards.mandatory_rule = rule,
 							"safeguards mandatory denial"
@@ -838,6 +841,7 @@ pub async fn evaluate(
 					},
 					PreDecision::FastPathSafe { .. } => {
 						summary.fast_path += 1;
+						*summary.reasons.entry("fast_path").or_default() += 1;
 						verdicts.insert(id.clone(), Verdict::Safe);
 					},
 					PreDecision::AskClassifier { floor } => to_classify.push((index, floor)),
@@ -926,7 +930,9 @@ pub async fn evaluate(
 					summary.input_tokens += outcome.response.usage.input_tokens;
 					summary.output_tokens += outcome.response.usage.output_tokens;
 					summary.max_latency_ms = summary.max_latency_ms.max(outcome.latency.as_millis());
-					verdicts.insert(id, policy::combine(&outcome.response.answers, floor));
+					let verdict = policy::combine(&outcome.response.answers, floor);
+					*summary.reasons.entry(verdict.reason()).or_default() += 1;
+					verdicts.insert(id, verdict);
 				},
 				Err(error) => {
 					summary.classifier_errors += 1;
@@ -1122,6 +1128,12 @@ fn log_summary(
 		safeguards.input_tokens = summary.input_tokens,
 		safeguards.output_tokens = summary.output_tokens,
 		safeguards.max_latency_ms = summary.max_latency_ms as u64,
+		safeguards.reasons = %summary
+			.reasons
+			.iter()
+			.map(|(reason, n)| format!("{reason}={n}"))
+			.collect::<Vec<_>>()
+			.join(","),
 		safeguards.transcript_truncated = plan.transcript_truncated,
 		safeguards.trace_id = ctx.trace_id.as_deref().unwrap_or(""),
 		safeguards.identity = ctx.identity.as_deref().unwrap_or(""),

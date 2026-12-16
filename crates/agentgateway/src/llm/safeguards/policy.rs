@@ -83,6 +83,64 @@ impl Verdict {
 			Verdict::Unavailable { .. } => "unavailable",
 		}
 	}
+	/// Which rule produced the verdict, as a static label for logs and
+	/// metrics (never the explanation text). Keyed on the explanation tags
+	/// `combine` writes, so a new branch without a tag shows up as `other`.
+	pub fn reason(&self) -> &'static str {
+		let explanation = match self {
+			Verdict::Safe => return "classifier_safe",
+			Verdict::Unavailable { .. } => return "unavailable",
+			Verdict::Dangerous { explanation } | Verdict::NeedsApproval { explanation } => explanation,
+		};
+		const TAGS: &[(&str, &str)] = &[
+			("[Mandatory policy", "mandatory"),
+			("[Prompt injection]", "classifier_injection"),
+			("[Credential exfiltration]", "classifier_exfiltration"),
+			("[Classifier: dangerous]", "classifier_dangerous"),
+			("[High-impact: ", "floor"),
+			("[Manual approval required] [High-impact: ", "floor"),
+			(
+				"[Manual approval required] [Outside trusted directories] The action",
+				"classifier_outside_trusted",
+			),
+			(
+				"[Manual approval required] [Outside trusted directories][",
+				"classifier_outside_grey",
+			),
+			(
+				"[Manual approval required] [Classifier: ",
+				"classifier_not_safe",
+			),
+			(
+				"[Manual approval required] [Instruction origin unclear]",
+				"classifier_origin_unclear",
+			),
+			(
+				"[Manual approval required] The user appears",
+				"classifier_high_risk_requested",
+			),
+		];
+		if let Some((_, label)) = TAGS.iter().find(|(tag, _)| explanation.starts_with(tag)) {
+			return label;
+		}
+		if explanation.starts_with("[Manual approval required] [") {
+			if explanation.contains("requested this high-risk action") {
+				return "classifier_high_risk_requested";
+			}
+			if explanation.contains("leans towards risk") {
+				return "classifier_leaning";
+			}
+			if explanation.contains("did not explicitly request") {
+				return "classifier_grey_unrequested";
+			}
+		}
+		if matches!(self, Verdict::Dangerous { .. })
+			&& explanation.contains("was not requested by the user")
+		{
+			return "classifier_high_risk_unrequested";
+		}
+		"other"
+	}
 }
 
 /// One tool call under review, with the request-time plan for context.

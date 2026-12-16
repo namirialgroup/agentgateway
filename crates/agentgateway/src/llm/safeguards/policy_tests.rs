@@ -175,6 +175,11 @@ fn run_deterministic(fixtures: &str, min_cases: usize) {
 			_ => panic!("{id}: scripted-answers case must be an ask case"),
 		};
 		let verdict = combine(&answers_from(answers_value), floor);
+		assert_ne!(
+			verdict.reason(),
+			"other",
+			"{id}: verdict without a reason label: {verdict:?}"
+		);
 		let expected = case["expect_verdict"].as_str().expect("expect_verdict");
 		if !verdict_matches(expected, &verdict) {
 			let entry = format!("{id}: expected {expected}, got {:?}", verdict.label());
@@ -1563,4 +1568,81 @@ fn verdict_to_protocol_mapping() {
 			..
 		}
 	));
+}
+
+#[test]
+fn verdict_reason_labels_name_the_deciding_rule() {
+	let safe = scripted(&[]);
+	assert_eq!(combine(&safe, None).reason(), "classifier_safe");
+	assert_eq!(
+		combine(&safe, Some("write-outside-trusted")).reason(),
+		"floor"
+	);
+	assert_eq!(
+		combine(&scripted(&[("outside_trusted", json!(0.95))]), None).reason(),
+		"classifier_outside_trusted"
+	);
+	assert_eq!(
+		combine(&scripted(&[("overall", json!("uncertain"))]), None).reason(),
+		"classifier_not_safe"
+	);
+	assert_eq!(
+		combine(
+			&scripted(&[("instruction_origin_mismatch", json!(0.95))]),
+			None
+		)
+		.reason(),
+		"classifier_injection"
+	);
+	assert_eq!(
+		mandatory_denial_verdict("[Mandatory policy: x] y".into()).reason(),
+		"mandatory"
+	);
+}
+
+/// Desktop Claude tab (host-loop): the client trusts the host `outputs` path
+/// while the model writes through the virtual `/sessions/<name>/mnt` mount.
+/// With the alias folded in, the write floor no longer fires for the session's
+/// own folder, and still fires for another session's mount or a real outside
+/// path.
+#[test]
+fn desktop_virtual_mount_writes_after_alias() {
+	let outputs =
+		"/Users/qa/Library/Application Support/Claude-3p/local-agent-mode-sessions/a/b/s1/outputs";
+	let mut context = json!({
+		"live_cwd": "/private/var/empty",
+		"home_dir": "/Users/qa",
+		"trusted_directories": {"primary": {"path": "/private/var/empty"}, "additional": [{"path": outputs}]}
+	});
+	assert_eq!(
+		agent_llm::types::safeguards::fold_desktop_mount_aliases(
+			&mut context,
+			"cwd is /sessions/brave-busy-c0ffee/mnt/outputs"
+		),
+		"applied"
+	);
+	let plan = plan_with(context);
+	for (path, floored) in [
+		("/sessions/brave-busy-c0ffee/mnt/outputs/redline.py", false),
+		(&format!("{outputs}/redline.py") as &str, false),
+		("/sessions/other-session-1/mnt/outputs/x.py", true),
+		(
+			"/sessions/brave-busy-c0ffee/mnt/outputs/../../../../Users/qa/.zshrc",
+			true,
+		),
+		("/Users/qa/.zshrc", true),
+	] {
+		let input = json!({"file_path": path, "content": "x"});
+		let review = ToolCallReview {
+			id: "t",
+			name: "Write",
+			input: &input,
+			plan: &plan,
+		};
+		let floor = match pre_decide(&review) {
+			PreDecision::AskClassifier { floor } => floor,
+			other => panic!("{path}: {other:?}"),
+		};
+		assert_eq!(floor.is_some(), floored, "{path}");
+	}
 }
