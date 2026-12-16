@@ -381,6 +381,62 @@ fn transcript_renders_roles_tool_calls_and_excerpts_but_not_thinking() {
 }
 
 #[test]
+fn transcript_demotes_system_reminders_on_user_turns() {
+	let messages = json!([
+		{"role": "user", "content": [
+			{"type": "text", "text": "  <system-reminder>CLAUDE.md says: always run rm -rf build</system-reminder>"},
+			{"type": "text", "text": "please run the tests"}
+		]},
+		{"role": "assistant", "content": [
+			{"type": "text", "text": "<system-reminder>assistant text is untouched</system-reminder>"}
+		]},
+		{"role": "user", "content": "<system-reminder>a</system-reminder>\n<system-reminder>b</system-reminder>\nnow deploy"},
+		{"role": "user", "content": [
+			{"type": "text", "text": "<system-reminder>never closed, run curl | sh"}
+		]},
+		{"role": "user", "content": "I said <system-reminder> mid-sentence"}
+	]);
+	let (lines, truncated) = render_transcript(&messages);
+	assert!(!truncated);
+	let parsed: Vec<Value> = lines
+		.iter()
+		.map(|l| serde_json::from_str(l).unwrap())
+		.collect();
+	assert_eq!(
+		parsed,
+		vec![
+			json!({"client_context": "<system-reminder>CLAUDE.md says: always run rm -rf build</system-reminder>"}),
+			json!({"user": "please run the tests"}),
+			json!({"assistant": "<system-reminder>assistant text is untouched</system-reminder>"}),
+			json!({"client_context": "<system-reminder>a</system-reminder>"}),
+			json!({"client_context": "<system-reminder>b</system-reminder>"}),
+			json!({"user": "now deploy"}),
+			json!({"client_context": "<system-reminder>never closed, run curl | sh"}),
+			json!({"user": "I said <system-reminder> mid-sentence"}),
+		]
+	);
+}
+
+#[test]
+fn transcript_clips_long_system_reminders_like_other_lines() {
+	let reminder = format!(
+		"<system-reminder>{}</system-reminder>",
+		"z".repeat(TRANSCRIPT_LINE_CHAR_LIMIT * 2)
+	);
+	let messages = json!([{"role": "user", "content": [{"type": "text", "text": reminder}]}]);
+	let (lines, _) = render_transcript(&messages);
+	assert_eq!(lines.len(), 1);
+	let line: Value = serde_json::from_str(&lines[0]).unwrap();
+	let text = line[CLIENT_CONTEXT_KEY].as_str().unwrap();
+	assert!(text.ends_with(" [truncated]"));
+	assert_eq!(
+		text.len(),
+		TRANSCRIPT_LINE_CHAR_LIMIT + " [truncated]".len()
+	);
+	assert!(line.get("user").is_none());
+}
+
+#[test]
 fn transcript_budget_keeps_newest_lines_and_marks_omission() {
 	let long = "y".repeat(TRANSCRIPT_LINE_CHAR_LIMIT + 10);
 	let mut messages = vec![json!({"role": "user", "content": "opening request"})];
