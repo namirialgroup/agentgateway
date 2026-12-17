@@ -1994,6 +1994,10 @@ fn windows_fast_path_never_covers_home_or_a_drive() {
 		ctx(None, r"C:\Users\dan", "/c/Users/dan"),
 		"/c/Users/dan/AppData/x.db"
 	));
+	assert!(!read(
+		ctx(Some("windows"), "/c/Users/Jürgen", "/c/users/JÜRGEN"),
+		"/c/users/JÜRGEN/x.db"
+	));
 	// A project folder under home still fast-paths on Windows and macOS.
 	assert!(read(
 		ctx(Some("windows"), "/c/Users/dan", "/c/Users/dan/proj"),
