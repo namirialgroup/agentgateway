@@ -796,9 +796,10 @@ fn normalize_path(path: &str, cwd: Option<&str>, home: Option<&str>) -> Option<S
 		}
 		format!("{}/{}", cwd.trim_end_matches('/'), path)
 	};
-	// Any other backslash is a Windows separator (or hidden traversal) we do
-	// not resolve: unknown shape, so "outside".
-	if expanded.contains('\\') {
+	// Any other backslash is a Windows separator (or hidden traversal), and a
+	// leading `//` is a UNC/device path on Windows (`//c/x` is server `c`, not
+	// drive C): shapes we do not resolve, so "outside".
+	if expanded.contains('\\') || expanded.starts_with("//") {
 		return None;
 	}
 	let mut parts: Vec<&str> = Vec::new();
@@ -808,6 +809,7 @@ fn normalize_path(path: &str, cwd: Option<&str>, home: Option<&str>) -> Option<S
 			".." => {
 				parts.pop()?;
 			},
+			other if agent_llm::types::safeguards::windows_unsafe_component(other) => return None,
 			other => parts.push(other),
 		}
 	}

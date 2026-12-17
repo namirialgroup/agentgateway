@@ -791,9 +791,28 @@ pub fn windows_drive_path_to_posix(path: &str) -> Option<String> {
 	let ok = rest
 		.split('/')
 		.filter(|c| !c.is_empty())
-		.all(|c| !c.ends_with(['.', ' ']) && !c.contains([':', '<', '>', '"', '|', '?', '*']));
+		.all(|c| !windows_unsafe_component(c));
 	let drive = (b[0] as char).to_ascii_lowercase();
 	ok.then(|| format!("/{drive}/{rest}").trim_end_matches('/').to_string())
+}
+
+/// A path component Windows would not treat as a plain file or folder name of
+/// that spelling: trailing dot or space (silently stripped, so they can hide
+/// traversal such as `.. `), `:` (alternate data streams), wildcard and
+/// reserved characters, and DOS device names (`CON`, `NUL`, `COM1`, `LPT1`,
+/// also with an extension). Callers reject these on every platform.
+pub fn windows_unsafe_component(c: &str) -> bool {
+	let stem = c
+		.split('.')
+		.next()
+		.unwrap_or(c)
+		.trim_end()
+		.to_ascii_uppercase();
+	let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+		|| (stem.len() == 4
+			&& (stem.starts_with("COM") || stem.starts_with("LPT"))
+			&& stem.as_bytes()[3].is_ascii_digit());
+	device || c.ends_with(['.', ' ']) || c.contains([':', '<', '>', '"', '|', '?', '*'])
 }
 
 #[derive(Debug, PartialEq, Eq)]

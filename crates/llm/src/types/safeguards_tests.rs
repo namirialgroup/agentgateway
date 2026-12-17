@@ -803,6 +803,9 @@ fn windows_drive_path_conversion() {
 		r"C:\x\y ",
 		r"C:\x\a:b",
 		r"C:\x\*",
+		r"C:\x\CON",
+		r"C:\x\nul.txt",
+		r"C:\x\.. \y",
 		"",
 	] {
 		assert_eq!(c(bad), None, "{bad}");

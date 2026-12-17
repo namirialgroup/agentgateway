@@ -1790,3 +1790,47 @@ fn posix_paths_with_backslashes_fail_closed() {
 		home
 	));
 }
+
+#[test]
+fn unc_device_and_reserved_shapes_fail_closed() {
+	let trusted = vec!["/c/Users/me/proj".to_string()];
+	let cwd = Some("/c/Users/me/proj");
+	let inside = |p: &str| is_within_trusted(p, &trusted, cwd, None);
+	// `//c/...` is UNC server `c` on Windows, not drive C.
+	assert!(!inside("//c/Users/me/proj/x"));
+	assert!(!inside("//./c/Users/me/proj/x"));
+	// A trusted UNC share never matches a drive path of the same spelling.
+	let unc = vec!["//s/share".to_string()];
+	assert!(!is_within_trusted(r"S:\share\x", &unc, None, None));
+	assert!(!is_within_trusted("//s/share/x", &unc, None, None));
+	// Streams, device names and stripped trailing characters, any spelling.
+	for p in [
+		"/c/Users/me/proj/memo:hidden",
+		"/c/Users/me/proj/CON",
+		"/c/Users/me/proj/nul.txt",
+		r"C:\Users\me\proj\COM1",
+		r"C:\Users\me\proj\LPT9.log",
+		".. /.. /x",
+		"sub. /x",
+	] {
+		assert!(!inside(p), "{p}");
+	}
+	assert!(inside("/c/Users/me/proj/console.txt"));
+	assert!(inside("/c/Users/me/proj/COM10/x"));
+	// The read fast path follows: no auto-approval for a `//` read.
+	let plan = plan_with(json!({
+		"platform": "windows",
+		"live_cwd": "/c/Users/me/proj",
+		"trusted_directories": ["/c/Users/me/proj"]
+	}));
+	assert!(!is_fast(&pre(
+		&plan,
+		"Read",
+		json!({"file_path": "//c/Users/me/proj/x"})
+	)));
+	assert!(is_fast(&pre(
+		&plan,
+		"Read",
+		json!({"file_path": "/c/Users/me/proj/x"})
+	)));
+}
