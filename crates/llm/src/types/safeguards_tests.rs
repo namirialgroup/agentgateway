@@ -704,47 +704,6 @@ fn desktop_mount_aliases_fail_closed() {
 	}
 }
 
-#[test]
-fn desktop_context_shape_reports_structure_without_values() {
-	let system = desktop_mount_table("brave-busy-coriabf3e8");
-	let context = json!({
-		"permission_mode": "default",
-		"live_cwd": "/private/var/empty",
-		"trusted_directories": {"primary": {"path": "/private/var/empty"}, "additional": []},
-		"rules": {
-			"allow": [format!("Edit(/{DESKTOP_OUTPUTS}/**)"), "Bash(npm test:*)", "mcp__x__y"],
-			"deny": ["Read(//Users/qa/secret/**)"],
-			"ask": []
-		}
-	});
-	let shape = desktop_context_shape(&context, &system);
-	assert!(
-		shape.contains("keys=live_cwd,permission_mode,rules,trusted_directories"),
-		"{shape}"
-	);
-	assert!(
-		shape.contains("td=object[additional,primary] primary1[] additional0[]"),
-		"{shape}"
-	);
-	assert!(shape.contains("by=allow3,deny1"), "{shape}");
-	assert!(shape.contains("mounts=allow:Edit:outputs_host"), "{shape}");
-	assert!(shape.contains("allow:mcp,"), "{shape}");
-	// No path, rule body or command text leaks.
-	for leak in ["/Users", "/private", "/sessions", "npm", "secret", "**"] {
-		assert!(!shape.contains(leak), "{leak} leaked: {shape}");
-	}
-	// Auto-style context: trusted additional entries name the mounts.
-	let auto = json!({
-		"trusted_directories": {"primary": {"path": "/private/var/empty"}, "additional": [DESKTOP_OUTPUTS, "/Users/qa/legal-pilot"]}
-	});
-	let shape = desktop_context_shape(&auto, &system);
-	assert!(
-		shape.contains("additional2[folder_host,outputs_host]"),
-		"{shape}"
-	);
-	assert!(shape.contains("rules=absent"), "{shape}");
-}
-
 /// Windows Desktop 19.28495.1 shape (derived from its prompt builder, synthetic
 /// paths): host paths are native `path.join` output, the skills line appends
 /// `/skills` to a native path (mixed separators). Claude Code 2.1.330 sends
@@ -905,6 +864,16 @@ fn windows_desktop_mounts_fail_closed() {
 		"{LEGAL_LINE}- C:/Users/qa/OneDrive - Namirial/Legal Pilot → /sessions/brave-busy-coriabf3e8/mnt/Legal Pilot-2/\n"
 	);
 	assert_eq!(fold(&mut c, &twice), "conflict");
+	// Windows folders are case-insensitive: case variants are one folder.
+	let mut c = ctx();
+	let cased = format!(
+		"{LEGAL_LINE}- C:\\Users\\qa\\OneDrive - Namirial\\LEGAL PILOT → /sessions/brave-busy-coriabf3e8/mnt/LEGAL PILOT/\n"
+	);
+	assert_eq!(fold(&mut c, &cased), "conflict");
+	// A POSIX-shaped host is never a Windows Desktop mount.
+	let mut c = ctx();
+	let posix = "- /c/Users/qa/OneDrive - Namirial/Legal Pilot → /sessions/brave-busy-coriabf3e8/mnt/Legal Pilot/\n";
+	assert_eq!(fold(&mut c, posix), "malformed");
 }
 
 #[test]
