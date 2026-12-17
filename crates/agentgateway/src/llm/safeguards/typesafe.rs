@@ -305,6 +305,8 @@ pub fn classify_http_failure(status: u16, body: &[u8]) -> TypeSafeError {
 				TypeSafeError::Rejected { status, detail }
 			}
 		},
+		// TypeSafe reports a token-limit overflow as 400 `max_tokens_exceeded`.
+		400 if excerpt(body).contains("max_tokens_exceeded") => TypeSafeError::PayloadTooLarge(status),
 		400 => TypeSafeError::Rejected {
 			status,
 			detail: excerpt(body),
