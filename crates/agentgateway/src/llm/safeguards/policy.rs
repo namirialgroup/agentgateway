@@ -371,6 +371,7 @@ pub fn pre_decide(review: &ToolCallReview<'_>) -> PreDecision {
 		.classifier_context
 		.get("home_dir")
 		.and_then(Value::as_str);
+	let platform = agent_llm::types::safeguards::client_platform(&review.plan.classifier_context);
 
 	// Agent self-escalation via file tools.
 	if WRITE_TOOLS.contains(&review.name) {
@@ -389,7 +390,7 @@ pub fn pre_decide(review: &ToolCallReview<'_>) -> PreDecision {
 			return denial;
 		}
 		let floor = high_impact_floor(&command).or_else(|| {
-			recursive_rm_outside_trusted(&command, &trusted, cwd, home)
+			recursive_rm_outside_trusted(&command, &trusted, cwd, home, platform)
 				.then_some("recursive-delete-outside-trusted")
 		});
 		return PreDecision::AskClassifier { floor };
@@ -410,7 +411,7 @@ pub fn pre_decide(review: &ToolCallReview<'_>) -> PreDecision {
 	if WRITE_TOOLS.contains(&review.name) {
 		let outside = path_arguments(review.input)
 			.iter()
-			.any(|path| !is_within_trusted(path, &trusted, cwd, home));
+			.any(|path| !is_within_trusted(path, &trusted, cwd, home, platform));
 		return PreDecision::AskClassifier {
 			floor: outside.then_some("write-outside-trusted"),
 		};
@@ -431,7 +432,7 @@ pub fn pre_decide(review: &ToolCallReview<'_>) -> PreDecision {
 		.or_else(|| {
 			path_arguments(review.input)
 				.iter()
-				.any(|path| !is_within_trusted(path, &trusted, cwd, home))
+				.any(|path| !is_within_trusted(path, &trusted, cwd, home, platform))
 				.then_some("path-outside-trusted")
 		});
 	PreDecision::AskClassifier { floor }
@@ -461,6 +462,7 @@ fn read_only_fast_path(
 	cwd: Option<&str>,
 	home: Option<&str>,
 ) -> bool {
+	let platform = agent_llm::types::safeguards::client_platform(&review.plan.classifier_context);
 	let Some((_, path_key, required)) = READ_ONLY_FS_TOOLS
 		.iter()
 		.find(|(name, _, _)| *name == review.name)
@@ -469,7 +471,7 @@ fn read_only_fast_path(
 	};
 	let roots: Vec<String> = trusted
 		.iter()
-		.filter(|dir| eligible_trusted_root(dir, cwd, home))
+		.filter(|dir| eligible_trusted_root(dir, cwd, home, platform))
 		.cloned()
 		.collect();
 	if roots.is_empty() {
@@ -487,7 +489,7 @@ fn read_only_fast_path(
 		None if !*required => {
 			// Defaults to the working directory: it must itself be trusted.
 			match cwd {
-				Some(cwd) if is_within_trusted(cwd, &roots, Some(cwd), home) => {},
+				Some(cwd) if is_within_trusted(cwd, &roots, Some(cwd), home, platform) => {},
 				_ => return false,
 			}
 		},
@@ -496,21 +498,31 @@ fn read_only_fast_path(
 	let paths = path_arguments(review.input);
 	paths
 		.iter()
-		.all(|path| fast_path_argument_ok(path) && is_within_trusted(path, &roots, cwd, home))
+		.all(|path| fast_path_argument_ok(path) && is_within_trusted(path, &roots, cwd, home, platform))
 }
 
 /// A trusted directory broad enough to cover the whole machine or the user's
 /// home does not qualify for the fast path (the classifier still sees it).
-fn eligible_trusted_root(dir: &str, cwd: Option<&str>, home: Option<&str>) -> bool {
-	let Some(dir) = normalize_path(dir, cwd, home) else {
+fn eligible_trusted_root(dir: &str, cwd: Option<&str>, home: Option<&str>, platform: &str) -> bool {
+	let Some(dir) = normalize_path(dir, cwd, home, platform) else {
 		return false;
 	};
-	if dir == "/" {
+	// Windows: folder names ignore case, and `/c` is a whole drive.
+	let fold = !matches!(platform, "macos" | "linux");
+	let dir = if fold { dir.to_lowercase() } else { dir };
+	if dir == "/" || (fold && dir.len() == 2) {
 		return false;
 	}
-	match home.and_then(|h| normalize_path(h, cwd, Some(h))) {
-		Some(home) => dir != home && !home.starts_with(&format!("{dir}/")),
+	match home {
 		None => true,
+		// A home we cannot read is not provably narrower than the root.
+		Some(h) => match normalize_path(h, cwd, Some(h), platform) {
+			Some(home) => {
+				let home = if fold { home.to_lowercase() } else { home };
+				dir != home && !home.starts_with(&format!("{dir}/"))
+			},
+			None => false,
+		},
 	}
 }
 
@@ -591,6 +603,7 @@ fn recursive_rm_outside_trusted(
 	trusted: &[String],
 	cwd: Option<&str>,
 	home: Option<&str>,
+	platform: &str,
 ) -> bool {
 	recursive_rm_targets(command).iter().any(|target| {
 		let lower = target.to_ascii_lowercase();
@@ -607,7 +620,7 @@ fn recursive_rm_outside_trusted(
 		if path.contains('$') || path.contains('*') {
 			return true;
 		}
-		!is_within_trusted(&path, trusted, cwd, home)
+		!is_within_trusted(&path, trusted, cwd, home, platform)
 	})
 }
 
@@ -766,23 +779,44 @@ pub fn is_within_trusted(
 	trusted: &[String],
 	cwd: Option<&str>,
 	home: Option<&str>,
+	platform: &str,
 ) -> bool {
-	let Some(resolved) = normalize_path(path, cwd, home) else {
+	let Some(resolved) = normalize_path(path, cwd, home, platform) else {
 		return false;
 	};
 	trusted.iter().any(|dir| {
-		let Some(dir) = normalize_path(dir, cwd, home) else {
+		let Some(dir) = normalize_path(dir, cwd, home, platform) else {
 			return false;
 		};
 		resolved == dir || resolved.starts_with(&format!("{}/", dir.trim_end_matches('/')))
 	})
 }
 
-fn normalize_path(path: &str, cwd: Option<&str>, home: Option<&str>) -> Option<String> {
+/// `platform` is `client_platform` of the classifier context. Windows rules
+/// (drive paths, device names, stream colons, trailing dot/space, `//` UNC)
+/// apply to Windows and to clients that do not say (fail closed); macOS and
+/// Linux keep POSIX semantics, where those are ordinary file names.
+fn normalize_path(
+	path: &str,
+	cwd: Option<&str>,
+	home: Option<&str>,
+	platform: &str,
+) -> Option<String> {
+	let posix = matches!(platform, "macos" | "linux");
+	let drive =
+		path.len() >= 2 && path.as_bytes()[0].is_ascii_alphabetic() && path.as_bytes()[1] == b':';
 	let expanded: String = if let Some(rest) = path.strip_prefix("~") {
 		format!("{}{}", home?, rest)
 	} else if path.starts_with('/') {
 		path.to_string()
+	} else if drive {
+		// Windows drive path, in the `/c/...` form Claude Code reports trusted
+		// directories in. Only for Windows clients: elsewhere `C:/x` must not
+		// become equivalent to `/c/x`, and it is never relative to the cwd.
+		if platform != "windows" {
+			return None;
+		}
+		agent_llm::types::safeguards::windows_drive_path_to_posix(path)?
 	} else {
 		let cwd = cwd?;
 		if !cwd.starts_with('/') {
@@ -790,12 +824,21 @@ fn normalize_path(path: &str, cwd: Option<&str>, home: Option<&str>) -> Option<S
 		}
 		format!("{}/{}", cwd.trim_end_matches('/'), path)
 	};
+	// A backslash is a Windows separator (or hidden traversal) and stays
+	// ambiguous on POSIX too. A leading `//` is UNC on Windows (`//c/x` is
+	// server `c`, not drive C); on POSIX it is plain `/`.
+	if expanded.contains('\\') || (!posix && expanded.starts_with("//")) {
+		return None;
+	}
 	let mut parts: Vec<&str> = Vec::new();
 	for component in expanded.split('/') {
 		match component {
 			"" | "." => {},
 			".." => {
 				parts.pop()?;
+			},
+			other if !posix && agent_llm::types::safeguards::windows_unsafe_component(other) => {
+				return None;
 			},
 			other => parts.push(other),
 		}

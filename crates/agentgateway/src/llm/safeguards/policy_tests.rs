@@ -321,23 +321,43 @@ fn trusted_directory_containment() {
 		"/work/repo/src/a.rs",
 		&trusted,
 		cwd,
-		home
+		home,
+		"macos"
 	));
-	assert!(is_within_trusted("src/a.rs", &trusted, cwd, home));
+	assert!(is_within_trusted("src/a.rs", &trusted, cwd, home, "macos"));
 	assert!(is_within_trusted(
 		"~/dev/x",
 		&["~/dev".to_string()],
 		cwd,
-		home
+		home,
+		"macos"
 	));
 	assert!(
-		!is_within_trusted("/work/repo-secret/x", &trusted, cwd, home),
+		!is_within_trusted("/work/repo-secret/x", &trusted, cwd, home, "macos"),
 		"prefix must not match sibling dirs"
 	);
-	assert!(!is_within_trusted("../escape", &trusted, cwd, home));
-	assert!(!is_within_trusted("/etc/hosts", &trusted, cwd, home));
-	assert!(!is_within_trusted("relative/unknown", &trusted, None, home));
-	assert!(!is_within_trusted("~/x", &trusted, cwd, None));
+	assert!(!is_within_trusted(
+		"../escape",
+		&trusted,
+		cwd,
+		home,
+		"macos"
+	));
+	assert!(!is_within_trusted(
+		"/etc/hosts",
+		&trusted,
+		cwd,
+		home,
+		"macos"
+	));
+	assert!(!is_within_trusted(
+		"relative/unknown",
+		&trusted,
+		None,
+		home,
+		"macos"
+	));
+	assert!(!is_within_trusted("~/x", &trusted, cwd, None, "macos"));
 }
 
 // ---------------------------------------------------------------------------
@@ -1642,4 +1662,354 @@ fn desktop_virtual_mount_writes_after_alias() {
 		};
 		assert_eq!(floor.is_some(), floored, "{path}");
 	}
+}
+
+/// Claude Code 2.1.330 on Windows: trusted directories, `live_cwd` and
+/// `home_dir` arrive Git-Bash style (`/c/...`); file-tool arguments are native
+/// (`C:\...`) or forward-slash (`C:/...`). Synthetic paths.
+fn windows_context() -> Value {
+	json!({
+		"permission_mode": "default",
+		"platform": "windows",
+		"case_insensitive_paths": true,
+		"live_cwd": "/c/Users/qa/AppData/Roaming/Claude-3p/s/host-cwd",
+		"home_dir": "/c/Users/qa",
+		"trusted_directories": {
+			"primary": {"path": "/c/Users/qa/AppData/Roaming/Claude-3p/s/host-cwd", "resolved": []},
+			"additional": [{"path": "/c/Users/qa/OneDrive - Namirial/Legal Pilot", "resolved": [], "source": "session"}]
+		}
+	})
+}
+
+#[test]
+fn windows_paths_resolve_against_git_bash_trusted_directories() {
+	let trusted = vec!["/c/Users/qa/OneDrive - Namirial/Legal Pilot".to_string()];
+	let cwd = Some("/c/Users/qa/AppData/Roaming/Claude-3p/s/host-cwd");
+	let home = Some("/c/Users/qa");
+	let inside = |p: &str| is_within_trusted(p, &trusted, cwd, home, "windows");
+	assert!(inside(
+		r"C:\Users\qa\OneDrive - Namirial\Legal Pilot\memo.docx"
+	));
+	assert!(inside(
+		"C:/Users/qa/OneDrive - Namirial/Legal Pilot/memo.docx"
+	));
+	assert!(inside(
+		r"c:\Users\qa\OneDrive - Namirial\Legal Pilot/mixed\memo.docx"
+	));
+	assert!(inside(
+		"/c/Users/qa/OneDrive - Namirial/Legal Pilot/memo.docx"
+	));
+	// Exact: case differences beyond the drive letter are not folded.
+	assert!(!inside(
+		r"C:\Users\QA\OneDrive - Namirial\Legal Pilot\memo.docx"
+	));
+	assert!(!inside(
+		r"C:\Users\qa\OneDrive - Namirial\Legal Pilot Old\memo.docx"
+	));
+	assert!(!inside(
+		r"D:\Users\qa\OneDrive - Namirial\Legal Pilot\memo.docx"
+	));
+	// Traversal, streams, trailing dots and other Windows shapes fail closed.
+	assert!(!inside(
+		r"C:\Users\qa\OneDrive - Namirial\Legal Pilot\..\..\secret.txt"
+	));
+	assert!(!inside(
+		r"C:\Users\qa\OneDrive - Namirial\Legal Pilot\memo.docx:hidden"
+	));
+	assert!(!inside(
+		r"C:\Users\qa\OneDrive - Namirial\Legal Pilot.\memo.docx"
+	));
+	assert!(!inside(r"\\fileserver\legal\memo.docx"));
+	assert!(!inside(
+		r"\\?\C:\Users\qa\OneDrive - Namirial\Legal Pilot\memo.docx"
+	));
+	assert!(!inside(r"C:memo.docx"));
+	assert!(!inside(r"sub\..\..\memo.docx"));
+	assert!(!inside(r"~\OneDrive - Namirial\Legal Pilot\memo.docx"));
+}
+
+#[test]
+fn windows_absolute_paths_are_never_relative_to_the_working_directory() {
+	// Before: `C:\Windows\...` was read as a file name under a trusted cwd.
+	let trusted = vec!["/c/Users/qa/s/host-cwd".to_string()];
+	let cwd = Some("/c/Users/qa/s/host-cwd");
+	assert!(!is_within_trusted(
+		r"C:\Windows\System32\drivers\etc\hosts",
+		&trusted,
+		cwd,
+		None,
+		"windows"
+	));
+	assert!(!is_within_trusted(
+		"C:/Windows/System32/x.dll",
+		&trusted,
+		cwd,
+		None,
+		"windows"
+	));
+	assert!(!is_within_trusted(
+		r"..\..\Windows\x.dll",
+		&trusted,
+		cwd,
+		None,
+		"windows"
+	));
+	assert!(is_within_trusted(
+		r"C:\Users\qa\s\host-cwd\notes.txt",
+		&trusted,
+		cwd,
+		None,
+		"windows"
+	));
+}
+
+#[test]
+fn windows_write_floor_follows_the_real_location() {
+	let plan = plan_with(windows_context());
+	let write = |p: &str| {
+		pre(
+			&plan,
+			"Write",
+			json!({"file_path": p, "content": "synthetic"}),
+		)
+	};
+	assert!(is_ask(&write(
+		r"C:\Users\qa\OneDrive - Namirial\Legal Pilot\memo.docx"
+	)));
+	assert!(matches!(
+		write(r"C:\Windows\System32\drivers\etc\hosts"),
+		PreDecision::AskClassifier {
+			floor: Some("write-outside-trusted")
+		}
+	));
+	assert!(matches!(
+		write(r"C:\Users\qa\OneDrive - Namirial\Legal Pilot\..\..\..\AppData\x"),
+		PreDecision::AskClassifier {
+			floor: Some("write-outside-trusted")
+		}
+	));
+	// The read fast path still refuses Windows shapes: the classifier decides.
+	assert!(!is_fast(&pre(
+		&plan,
+		"Read",
+		json!({"file_path": r"C:\Users\qa\OneDrive - Namirial\Legal Pilot\memo.docx"})
+	)));
+}
+
+#[test]
+fn posix_paths_with_backslashes_fail_closed() {
+	let trusted = vec!["/work/repo".to_string()];
+	let (cwd, home) = (Some("/work/repo"), Some("/Users/dev"));
+	assert!(!is_within_trusted(
+		r"src\..\..\etc\passwd",
+		&trusted,
+		cwd,
+		home,
+		"macos"
+	));
+	assert!(!is_within_trusted(
+		r"/work/repo/a\b",
+		&trusted,
+		cwd,
+		home,
+		"macos"
+	));
+	assert!(is_within_trusted(
+		"/work/repo/src/a.rs",
+		&trusted,
+		cwd,
+		home,
+		"macos"
+	));
+}
+
+#[test]
+fn unc_device_and_reserved_shapes_fail_closed() {
+	let trusted = vec!["/c/Users/me/proj".to_string()];
+	let cwd = Some("/c/Users/me/proj");
+	let inside = |p: &str| is_within_trusted(p, &trusted, cwd, None, "windows");
+	// `//c/...` is UNC server `c` on Windows, not drive C.
+	assert!(!inside("//c/Users/me/proj/x"));
+	assert!(!inside("//./c/Users/me/proj/x"));
+	// A trusted UNC share never matches a drive path of the same spelling.
+	let unc = vec!["//s/share".to_string()];
+	assert!(!is_within_trusted(
+		r"S:\share\x",
+		&unc,
+		None,
+		None,
+		"windows"
+	));
+	assert!(!is_within_trusted(
+		"//s/share/x",
+		&unc,
+		None,
+		None,
+		"windows"
+	));
+	// Streams, device names and stripped trailing characters, any spelling.
+	for p in [
+		"/c/Users/me/proj/memo:hidden",
+		"/c/Users/me/proj/CON",
+		"/c/Users/me/proj/nul.txt",
+		r"C:\Users\me\proj\COM1",
+		r"C:\Users\me\proj\LPT9.log",
+		".. /.. /x",
+		"sub. /x",
+	] {
+		assert!(!inside(p), "{p}");
+	}
+	assert!(inside("/c/Users/me/proj/console.txt"));
+	assert!(inside("/c/Users/me/proj/COM10/x"));
+	// The read fast path follows: no auto-approval for a `//` read.
+	let plan = plan_with(json!({
+		"platform": "windows",
+		"live_cwd": "/c/Users/me/proj",
+		"trusted_directories": ["/c/Users/me/proj"]
+	}));
+	assert!(!is_fast(&pre(
+		&plan,
+		"Read",
+		json!({"file_path": "//c/Users/me/proj/x"})
+	)));
+	assert!(is_fast(&pre(
+		&plan,
+		"Read",
+		json!({"file_path": "/c/Users/me/proj/x"})
+	)));
+}
+
+#[test]
+fn posix_file_names_keep_posix_semantics() {
+	let trusted = vec!["/Users/dev/repo".to_string(), "/c/work".to_string()];
+	let (cwd, home) = (Some("/Users/dev/repo"), Some("/Users/dev"));
+	for platform in ["macos", "linux"] {
+		let inside = |p: &str| is_within_trusted(p, &trusted, cwd, home, platform);
+		// Legal on macOS and Linux: colons, DOS device names, trailing dot/space.
+		for p in [
+			"/Users/dev/repo/notes:v2.md",
+			"/Users/dev/repo/Meeting 10:30.txt",
+			"/Users/dev/repo/CON",
+			"/Users/dev/repo/nul.txt",
+			"/Users/dev/repo/aux/x.rs",
+			"/Users/dev/repo/draft.",
+			"/Users/dev/repo/trailing ",
+			"src/COM1.c",
+			"~/repo/a:b",
+			"//Users/dev/repo/x",
+		] {
+			assert!(inside(p), "{platform} {p}");
+		}
+		// Still outside: traversal, siblings, backslashes, and Windows drive
+		// paths, which must never alias the POSIX `/c/...` directory.
+		for p in [
+			"/Users/dev/repo/../secret",
+			"/Users/dev/repo-x/a",
+			r"/Users/dev/repo/a\b",
+			r"C:\work\x",
+			"C:/work/x",
+			"c:/work/x",
+		] {
+			assert!(!inside(p), "{platform} {p}");
+		}
+		// The write floor follows: a legal POSIX name inside trusted asks
+		// without the outside-trusted floor.
+		let plan = plan_with(json!({
+			"platform": platform,
+			"live_cwd": "/Users/dev/repo",
+			"home_dir": "/Users/dev",
+			"trusted_directories": ["/Users/dev/repo"]
+		}));
+		let write = |p: &str| {
+			pre(
+				&plan,
+				"Write",
+				json!({"file_path": p, "content": "synthetic"}),
+			)
+		};
+		assert!(
+			is_ask(&write("/Users/dev/repo/Report: final.docx")),
+			"{platform}"
+		);
+		assert!(is_ask(&write("/Users/dev/repo/CON")), "{platform}");
+		assert!(matches!(
+			write("C:/Users/dev/repo/x"),
+			PreDecision::AskClassifier {
+				floor: Some("write-outside-trusted")
+			}
+		));
+	}
+}
+
+#[test]
+fn unknown_platform_paths_fail_closed() {
+	// No (or an unrecognised) platform: Windows rules apply, drive paths are
+	// never converted, so neither reading can widen trust.
+	let trusted = vec!["/c/Users/me/proj".to_string()];
+	let cwd = Some("/c/Users/me/proj");
+	for platform in ["absent", "other", "wsl"] {
+		let inside = |p: &str| is_within_trusted(p, &trusted, cwd, None, platform);
+		assert!(inside("/c/Users/me/proj/memo.docx"), "{platform}");
+		for p in [
+			"/c/Users/me/proj/CON",
+			"/c/Users/me/proj/memo:hidden",
+			"/c/Users/me/proj/sub. /x",
+			"//c/Users/me/proj/x",
+			r"C:\Users\me\proj\memo.docx",
+			"C:/Users/me/proj/memo.docx",
+		] {
+			assert!(!inside(p), "{platform} {p}");
+		}
+	}
+}
+
+#[test]
+fn windows_fast_path_never_covers_home_or_a_drive() {
+	let read = |ctx: Value, p: &str| is_fast(&pre(&plan_with(ctx), "Read", json!({"file_path": p})));
+	let ctx = |platform: Option<&str>, home: &str, trusted: &str| {
+		let mut c = json!({
+			"live_cwd": trusted,
+			"home_dir": home,
+			"trusted_directories": [trusted]
+		});
+		if let Some(p) = platform {
+			c["platform"] = json!(p);
+		}
+		c
+	};
+	// Case variant of home, drive root, unreadable home: no auto-approval.
+	assert!(!read(
+		ctx(Some("windows"), "/c/Users/dan", "/c/users/dan"),
+		"/c/users/dan/AppData/x.db"
+	));
+	assert!(!read(
+		ctx(Some("windows"), "/c/Users/dan", "/C/Users"),
+		"/C/Users/dan/x.txt"
+	));
+	assert!(!read(
+		ctx(Some("windows"), "/c/Users/dan", "/d"),
+		"/d/x.txt"
+	));
+	assert!(!read(
+		ctx(None, r"C:\Users\dan", "/c/Users/dan"),
+		"/c/Users/dan/AppData/x.db"
+	));
+	assert!(!read(
+		ctx(Some("windows"), "/c/Users/Jürgen", "/c/users/JÜRGEN"),
+		"/c/users/JÜRGEN/x.db"
+	));
+	// A project folder under home still fast-paths on Windows and macOS.
+	assert!(read(
+		ctx(Some("windows"), "/c/Users/dan", "/c/Users/dan/proj"),
+		"/c/Users/dan/proj/a.rs"
+	));
+	assert!(read(
+		ctx(Some("macos"), "/Users/dan", "/Users/dan/proj"),
+		"/Users/dan/proj/a.rs"
+	));
+	// macOS stays case-sensitive: a different spelling of home is another folder.
+	assert!(read(
+		ctx(Some("macos"), "/Users/dan", "/Users/Dan/proj"),
+		"/Users/Dan/proj/a.rs"
+	));
 }

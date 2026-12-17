@@ -684,9 +684,15 @@ impl SafeguardsReviewPlan {
 ///   path is exactly a trusted directory and its folder is that directory's
 ///   basename; read-only, nested, hidden or unknown-annotation mounts never are.
 ///
+/// On Windows (context `platform` = "windows") Desktop lists native host paths
+/// (`C:\\Users\\…`) while Claude Code reports trusted directories Git-Bash
+/// style (`/c/Users/…`); host paths are converted to that form before the
+/// exact comparison (see `windows_drive_path_to_posix`).
+///
 /// Conversation content is never read. Returns a static label for diagnostics.
 pub fn fold_desktop_mount_aliases(context: &mut Value, system_text: &str) -> &'static str {
-	let mounts = match desktop_mount_table(system_text) {
+	let windows = client_platform(context) == "windows";
+	let mounts = match desktop_mount_table(system_text, windows) {
 		Ok(mounts) if mounts.is_empty() => return "absent",
 		Ok(mounts) => mounts,
 		Err(label) => return label,
@@ -756,6 +762,64 @@ pub fn fold_desktop_mount_aliases(context: &mut Value, system_text: &str) -> &'s
 	"applied"
 }
 
+/// Bounded client platform from Claude Code's classifier context, for
+/// telemetry and platform-aware path handling. Never echoes client text.
+pub fn client_platform(context: &Value) -> &'static str {
+	match context.get("platform").and_then(Value::as_str) {
+		Some("windows") => "windows",
+		Some("macos") => "macos",
+		Some("linux") => "linux",
+		Some("wsl") => "wsl",
+		Some(_) => "other",
+		None => "absent",
+	}
+}
+
+/// Claude Code on Windows reports paths Git-Bash style: `C:\\a\\b` becomes
+/// `/c/a/b` (drive letter lowercased, `\\` to `/`). Converts a drive-absolute
+/// Windows path to that form so it compares exactly with the trusted
+/// directories the client sends. `None` for anything else, and for components
+/// Windows would silently rewrite or that hide traversal (`.`, `..`, trailing
+/// dot or space) or that carry reserved characters (`:` streams, wildcards):
+/// callers fail closed on `None`.
+pub fn windows_drive_path_to_posix(path: &str) -> Option<String> {
+	let b = path.as_bytes();
+	if b.len() < 3 || !b[0].is_ascii_alphabetic() || b[1] != b':' || !matches!(b[2], b'\\' | b'/') {
+		return None;
+	}
+	let rest = path[3..].replace('\\', "/");
+	let ok = rest
+		.split('/')
+		.filter(|c| !c.is_empty())
+		.all(|c| !windows_unsafe_component(c));
+	let drive = (b[0] as char).to_ascii_lowercase();
+	ok.then(|| format!("/{drive}/{rest}").trim_end_matches('/').to_string())
+}
+
+/// A path component Windows would not treat as a plain file or folder name of
+/// that spelling: trailing dot or space (silently stripped, so they can hide
+/// traversal such as `.. `), `:` (alternate data streams), wildcard and
+/// reserved characters, and DOS device names (`CON`, `NUL`, `COM1`, `LPT1`,
+/// also with an extension). Callers apply this to Windows (and unknown-platform)
+/// clients only: on macOS and Linux these are ordinary file names.
+pub fn windows_unsafe_component(c: &str) -> bool {
+	let stem = c
+		.split('.')
+		.next()
+		.unwrap_or(c)
+		.trim_end()
+		.to_ascii_uppercase();
+	let device = matches!(
+		stem.as_str(),
+		"CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+	) || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+		&& matches!(
+			&stem[3..],
+			"0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+		));
+	device || c.ends_with(['.', ' ']) || c.contains([':', '<', '>', '"', '|', '?', '*'])
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum MountKind {
 	/// `outputs`, annotated "(your outputs directory)".
@@ -793,7 +857,7 @@ fn mount_like(line: &str) -> Option<(&str, &str)> {
 /// `MAX_DESKTOP_MOUNTS` lines, a malformed line, two session names or a host
 /// or virtual path listed twice rejects the whole table (`malformed`,
 /// `ambiguous`, `conflict`).
-fn desktop_mount_table(text: &str) -> Result<Vec<Mount>, &'static str> {
+fn desktop_mount_table(text: &str, windows: bool) -> Result<Vec<Mount>, &'static str> {
 	let lines: Vec<&str> = text.lines().collect();
 	let headers: Vec<usize> = (0..lines.len())
 		.filter(|&i| lines[i].starts_with(DESKTOP_MOUNT_HEADER))
@@ -823,7 +887,18 @@ fn desktop_mount_table(text: &str) -> Result<Vec<Mount>, &'static str> {
 			// A listed entry that is not a VM mount is not Desktop's table.
 			return Err("malformed");
 		};
-		let host = host.trim().trim_end_matches('/');
+		let host = host.trim();
+		// Windows Desktop lists drive-absolute host paths; anything else
+		// Windows-shaped (UNC, device, drive root) is not a mount we can bind.
+		let host = match (windows, host.starts_with('/')) {
+			(true, false) => match windows_drive_path_to_posix(host) {
+				Some(h) if h.len() > 2 => h,
+				_ => return Err("malformed"),
+			},
+			(true, true) => return Err("malformed"),
+			_ => host.trim_end_matches('/').to_string(),
+		};
+		let host = host.as_str();
 		// The annotation is a trailing `(...)`; folder names may contain spaces.
 		let (virt, annotation) = match right.rfind('(') {
 			Some(at) if right.ends_with(')') => (right[..at].trim_end(), &right[at..]),
@@ -851,7 +926,9 @@ fn desktop_mount_table(text: &str) -> Result<Vec<Mount>, &'static str> {
 			Some(name) if name != parts[2] => return Err("ambiguous"),
 			Some(_) => {},
 		}
-		if out.iter().any(|m| m.host == host || m.virt == virt) {
+		// Windows folders are case-insensitive: case variants are one folder.
+		let same_host = |m: &Mount| m.host == host || (windows && m.host.eq_ignore_ascii_case(host));
+		if out.iter().any(|m| same_host(m) || m.virt == virt) {
 			return Err("conflict");
 		}
 		let folder = parts[4..].join("/");
@@ -890,218 +967,6 @@ fn collect_trusted_entry(entry: &Value, out: &mut Vec<String>) {
 		},
 		_ => {},
 	}
-}
-
-/// Structural summary of a Desktop request's classifier context, for the
-/// owner-only Manual-mode diagnostic probe. Logs key names, entry counts,
-/// rule behaviours and tool categories, and whether a trusted entry or a rule
-/// names a session mount (outputs / connected folder, host or VM path). Never
-/// emits a path, a rule string or any other value. Decisions are unaffected.
-// shortcut: temporary diagnostic, remove once the Manual-mode context is known.
-pub fn desktop_context_shape(context: &Value, system_text: &str) -> String {
-	let mounts = desktop_mount_table(system_text).unwrap_or_default();
-	let norm = |s: &str| s.replace("//", "/").trim_end_matches('/').to_string();
-	let names = |s: &str| -> Vec<&'static str> {
-		let s = norm(s);
-		let mut hit = Vec::new();
-		for m in &mounts {
-			let label = match m.kind {
-				MountKind::Outputs => "outputs",
-				MountKind::Folder => "folder",
-				MountKind::Other => "other",
-			};
-			if s.contains(&m.host) {
-				hit.push(if label == "outputs" {
-					"outputs_host"
-				} else if label == "folder" {
-					"folder_host"
-				} else {
-					"other_host"
-				});
-			}
-			if s.contains(&m.virt) {
-				hit.push(if label == "outputs" {
-					"outputs_vm"
-				} else if label == "folder" {
-					"folder_vm"
-				} else {
-					"other_vm"
-				});
-			}
-		}
-		hit
-	};
-	let kind = |v: &Value| match v {
-		Value::Null => "null",
-		Value::Bool(_) => "bool",
-		Value::Number(_) => "number",
-		Value::String(_) => "string",
-		Value::Array(_) => "array",
-		Value::Object(_) => "object",
-	};
-	let mut out: Vec<String> = Vec::new();
-	let map = context.as_object();
-	let mut keys: Vec<&str> = map
-		.map(|m| {
-			m.keys()
-				.map(String::as_str)
-				.filter(|k| CONTEXT_KEYS.contains(k))
-				.collect()
-		})
-		.unwrap_or_default();
-	keys.sort_unstable();
-	out.push(format!("keys={}", keys.join(",")));
-	out.push(format!(
-		"mounts=outputs{}/folder{}/other{}",
-		mounts
-			.iter()
-			.filter(|m| m.kind == MountKind::Outputs)
-			.count(),
-		mounts
-			.iter()
-			.filter(|m| m.kind == MountKind::Folder)
-			.count(),
-		mounts.iter().filter(|m| m.kind == MountKind::Other).count()
-	));
-	// trusted_directories: form, group sizes, and which mounts each group names.
-	let td = map.and_then(|m| m.get("trusted_directories"));
-	let group = |v: Option<&Value>| -> (usize, Vec<&'static str>) {
-		let mut paths = Vec::new();
-		match v {
-			Some(Value::Array(items)) => items
-				.iter()
-				.for_each(|e| collect_trusted_entry(e, &mut paths)),
-			Some(entry) => collect_trusted_entry(entry, &mut paths),
-			None => {},
-		}
-		let n = match v {
-			Some(Value::Array(items)) => items.len(),
-			Some(_) => 1,
-			None => 0,
-		};
-		let mut hits: Vec<&'static str> = paths.iter().flat_map(|p| names(p)).collect();
-		hits.sort_unstable();
-		hits.dedup();
-		(n, hits)
-	};
-	match td {
-		Some(Value::Object(g)) => {
-			let mut gk: Vec<&str> = g
-				.keys()
-				.map(String::as_str)
-				.filter(|k| k.len() <= 24 && k.chars().all(|c| c.is_ascii_lowercase() || c == '_'))
-				.collect();
-			gk.sort_unstable();
-			let (p, ph) = group(g.get("primary"));
-			let (a, ah) = group(g.get("additional"));
-			out.push(format!(
-				"td=object[{}] primary{}[{}] additional{}[{}]",
-				gk.join(","),
-				p,
-				ph.join(","),
-				a,
-				ah.join(",")
-			));
-		},
-		Some(v @ Value::Array(_)) => {
-			let (n, h) = group(Some(v));
-			out.push(format!("td=array{}[{}]", n, h.join(",")));
-		},
-		Some(v) => out.push(format!("td={}", kind(v))),
-		None => out.push("td=absent".to_string()),
-	}
-	// rules: every string leaf, tagged with the nearest allow/ask/deny marker.
-	fn walk<'a>(v: &'a Value, behaviour: &'static str, out: &mut Vec<(&'static str, &'a str)>) {
-		let tag = |k: &str, cur: &'static str| match k.to_ascii_lowercase().as_str() {
-			"allow" | "always_allow" | "alwaysallow" | "allowed" => "allow",
-			"ask" | "always_ask" | "alwaysask" => "ask",
-			"deny" | "always_deny" | "alwaysdeny" | "denied" => "deny",
-			_ => cur,
-		};
-		match v {
-			Value::String(s) => out.push((behaviour, s.as_str())),
-			Value::Array(items) => items.iter().for_each(|i| walk(i, behaviour, out)),
-			Value::Object(m) => {
-				let own = ["behavior", "behaviour", "rule_behavior", "ruleBehavior"]
-					.iter()
-					.find_map(|k| m.get(*k).and_then(Value::as_str))
-					.map(|b| tag(b, behaviour))
-					.unwrap_or(behaviour);
-				for (k, child) in m {
-					if ["behavior", "behaviour", "rule_behavior", "ruleBehavior"].contains(&k.as_str()) {
-						continue;
-					}
-					walk(child, tag(k, own), out);
-				}
-			},
-			_ => {},
-		}
-	}
-	match map.and_then(|m| m.get("rules")) {
-		None => out.push("rules=absent".to_string()),
-		Some(rules) => {
-			let mut leaves = Vec::new();
-			walk(rules, "unknown", &mut leaves);
-			let mut top: Vec<&str> = rules
-				.as_object()
-				.map(|m| {
-					m.keys()
-						.map(String::as_str)
-						.filter(|k| k.len() <= 24 && k.chars().all(|c| c.is_ascii_alphabetic() || c == '_'))
-						.collect()
-				})
-				.unwrap_or_default();
-			top.sort_unstable();
-			let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
-			let mut tools: std::collections::BTreeSet<String> = Default::default();
-			let mut hits: std::collections::BTreeSet<String> = Default::default();
-			for (b, s) in &leaves {
-				*counts.entry((*b).to_string()).or_default() += 1;
-				let head = s.split('(').next().unwrap_or("").trim();
-				let tool = if head.starts_with("mcp__") {
-					"mcp"
-				} else {
-					// Known tool names only: a free-text rule must not leak a word.
-					[
-						"Bash",
-						"Read",
-						"Edit",
-						"Write",
-						"MultiEdit",
-						"NotebookEdit",
-						"Glob",
-						"Grep",
-						"WebFetch",
-						"WebSearch",
-						"Task",
-						"Agent",
-						"Skill",
-					]
-					.into_iter()
-					.find(|t| *t == head)
-					.unwrap_or("other")
-				};
-				tools.insert(format!(
-					"{b}:{tool}{}",
-					if s.contains('(') { "()" } else { "" }
-				));
-				for n in names(s) {
-					hits.insert(format!("{b}:{tool}:{n}"));
-				}
-			}
-			let counts: Vec<String> = counts.iter().map(|(k, v)| format!("{k}{v}")).collect();
-			out.push(format!(
-				"rules={}[{}] strings={} by={} tools={} mounts={}",
-				kind(rules),
-				top.join(","),
-				leaves.len(),
-				counts.join(","),
-				tools.into_iter().collect::<Vec<_>>().join(","),
-				hits.into_iter().collect::<Vec<_>>().join(",")
-			));
-		},
-	}
-	out.join(" ")
 }
 
 /// Render the conversation to budgeted JSON lines. The opening message keeps

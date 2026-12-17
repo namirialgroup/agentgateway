@@ -2058,18 +2058,6 @@ impl AIProvider {
 							.join("\n"),
 						_ => String::new(),
 					};
-					// Owner-canary diagnostic: structure of the client-sent context
-					// (no values), logged before the fold. Others: nothing logged.
-					if safeguards::runtime()
-						.config
-						.desktop_mounts_eligible(identity.as_deref())
-					{
-						info!(
-							safeguards.desktop_ctx =
-								types::safeguards::desktop_context_shape(&plan.classifier_context, &system_text),
-							"claude code safeguards desktop context shape"
-						);
-					}
 					let mounts = safeguards::fold_desktop_mounts_for(
 						&safeguards::runtime().config,
 						identity.as_deref(),
@@ -2090,6 +2078,8 @@ impl AIProvider {
 						safeguards.desktop_mounts_eligible = mounts.eligible,
 						safeguards.desktop_mounts_applied = mounts.applied,
 						safeguards.trusted_dirs = plan.trusted_directories().len(),
+						safeguards.client_platform =
+							types::safeguards::client_platform(&plan.classifier_context),
 						"claude code safeguards handled locally for a non-native leg"
 					);
 					Some(Arc::new(plan))
