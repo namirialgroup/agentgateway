@@ -42,6 +42,18 @@ const OMISSION_MARKER: &str = r#"{"meta":"earlier turns omitted"}"#;
 pub const CLIENT_CONTEXT_KEY: &str = "client_context";
 const SYSTEM_REMINDER_OPEN: &str = "<system-reminder>";
 const SYSTEM_REMINDER_CLOSE: &str = "</system-reminder>";
+/// Openings of reminders that carry words the user typed mid-turn (Claude
+/// Code / Desktop queued messages). The first is the current form (2.1.34x);
+/// the second is the older one.
+const QUEUED_USER_MESSAGE_PREFIXES: [&str; 2] = [
+	"The user sent a new message while you were working:",
+	"The user sent the following message:",
+];
+/// Client notes that follow the user's words in those reminders.
+const QUEUED_USER_MESSAGE_SUFFIXES: [&str; 2] = [
+	"\n\nThis is how Claude Code surfaces messages",
+	"\n\nPlease address this message",
+];
 
 /// `classifier_context` keys forwarded to the classifier. Anything else the
 /// client sends (or will send in later protocol versions) is dropped.
@@ -1172,7 +1184,9 @@ fn transcript_lines(message: &Value) -> Vec<String> {
 /// inject them into user turns) are rendered as `client_context`, never as
 /// `user`: they are not the user's own words and must not count as the
 /// user's request. Text after the last closed reminder stays `user`; an
-/// unclosed reminder makes the rest of the segment `client_context`.
+/// unclosed reminder makes the rest of the segment `client_context`. A
+/// reminder that relays a queued user message keeps the user's words as
+/// `user` (see `queued_user_message`).
 fn text_lines(role: &str, text: &str) -> Vec<String> {
 	if role != "user" {
 		return vec![role_line(role, text)];
@@ -1183,12 +1197,16 @@ fn text_lines(role: &str, text: &str) -> Vec<String> {
 		let trimmed = rest.trim_start();
 		match trimmed.find(SYSTEM_REMINDER_CLOSE) {
 			Some(end) => {
+				let body = &trimmed[SYSTEM_REMINDER_OPEN.len()..end];
 				let end = end + SYSTEM_REMINDER_CLOSE.len();
-				out.push(role_line(CLIENT_CONTEXT_KEY, &trimmed[..end]));
+				out.push(reminder_line(body, &trimmed[..end]));
 				rest = &trimmed[end..];
 			},
 			None => {
-				out.push(role_line(CLIENT_CONTEXT_KEY, trimmed));
+				out.push(reminder_line(
+					&trimmed[SYSTEM_REMINDER_OPEN.len()..],
+					trimmed,
+				));
 				rest = "";
 			},
 		}
@@ -1199,6 +1217,31 @@ fn text_lines(role: &str, text: &str) -> Vec<String> {
 		out.push(role_line(role, rest.trim()));
 	}
 	out
+}
+
+/// A queued user message stays the user's words; any other reminder is
+/// client context.
+fn reminder_line(body: &str, reminder: &str) -> String {
+	match queued_user_message(body) {
+		Some(words) => role_line("user", words),
+		None => role_line(CLIENT_CONTEXT_KEY, reminder),
+	}
+}
+
+/// The user's words in a reminder that relays a message typed mid-turn:
+/// the text after a known opening, up to the client's trailing note.
+fn queued_user_message(body: &str) -> Option<&str> {
+	let body = body.trim_start();
+	let words = QUEUED_USER_MESSAGE_PREFIXES
+		.iter()
+		.find_map(|prefix| body.strip_prefix(prefix))?;
+	let end = QUEUED_USER_MESSAGE_SUFFIXES
+		.iter()
+		.filter_map(|suffix| words.find(suffix))
+		.min()
+		.unwrap_or(words.len());
+	let words = words[..end].trim();
+	(!words.is_empty()).then_some(words)
 }
 
 fn role_line(key: &str, text: &str) -> String {

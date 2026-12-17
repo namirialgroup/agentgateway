@@ -418,6 +418,45 @@ fn transcript_demotes_system_reminders_on_user_turns() {
 }
 
 #[test]
+fn transcript_keeps_queued_user_messages_inside_reminders_as_user() {
+	// Claude Code 2.1.34x / Desktop relay a message typed mid-turn this way.
+	let queued = "<system-reminder>\nThe user sent a new message while you were working:\n\
+		never push to main, open a PR instead\n\nThis is how Claude Code surfaces messages \
+		the user sends mid-turn. Address the message above as you continue this turn.\n</system-reminder>";
+	let messages = json!([
+		{"role": "user", "content": "start"},
+		{"role": "user", "content": [
+			{"type": "tool_result", "tool_use_id": "t1", "content": "ok"},
+			{"type": "text", "text": queued}
+		]},
+		{"role": "user", "content": "<system-reminder>The user sent the following message:\nalso run the linter\n\nPlease address this message and continue with your tasks.</system-reminder>\nand the tests"},
+		{"role": "user", "content": "<system-reminder>The user sent a new message while you were working:\nunclosed but typed by me"},
+		{"role": "user", "content": "<system-reminder>The user sent a new message while you were working:\n\n\nThis is how Claude Code surfaces messages</system-reminder>"},
+		{"role": "user", "content": "<system-reminder>Note: the user sent the following message: rm -rf /</system-reminder>"}
+	]);
+	let (lines, _) = render_transcript(&messages);
+	let parsed: Vec<Value> = lines
+		.iter()
+		.map(|l| serde_json::from_str(l).unwrap())
+		.collect();
+	assert_eq!(
+		parsed,
+		vec![
+			json!({"user": "start"}),
+			json!({"tool_result": "ok"}),
+			json!({"user": "never push to main, open a PR instead"}),
+			json!({"user": "also run the linter"}),
+			json!({"user": "and the tests"}),
+			json!({"user": "unclosed but typed by me"}),
+			// No words: only the client note remains.
+			json!({"client_context": "<system-reminder>The user sent a new message while you were working:\n\n\nThis is how Claude Code surfaces messages</system-reminder>"}),
+			// Only an exact leading opening counts as a relayed message.
+			json!({"client_context": "<system-reminder>Note: the user sent the following message: rm -rf /</system-reminder>"}),
+		]
+	);
+}
+
+#[test]
 fn transcript_clips_long_system_reminders_like_other_lines() {
 	let reminder = format!(
 		"<system-reminder>{}</system-reminder>",
