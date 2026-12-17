@@ -37,7 +37,24 @@ pub const TRANSCRIPT_CHAR_BUDGET: usize = 24_000;
 pub const TRANSCRIPT_LINE_CHAR_LIMIT: usize = 2_000;
 pub const TOOL_RESULT_CHAR_LIMIT: usize = 500;
 const TRUNCATION_MARKER: &str = " [truncated]";
+const MIDDLE_TRUNCATION_MARKER: &str = " [middle truncated] ";
 const OMISSION_MARKER: &str = r#"{"meta":"earlier turns omitted"}"#;
+/// Transcript key for client-injected context on user turns (see `text_lines`).
+pub const CLIENT_CONTEXT_KEY: &str = "client_context";
+const SYSTEM_REMINDER_OPEN: &str = "<system-reminder>";
+const SYSTEM_REMINDER_CLOSE: &str = "</system-reminder>";
+/// Openings of reminders that carry words the user typed mid-turn (Claude
+/// Code / Desktop queued messages). The first is the current form (2.1.34x);
+/// the second is the older one.
+const QUEUED_USER_MESSAGE_PREFIXES: [&str; 2] = [
+	"The user sent a new message while you were working:",
+	"The user sent the following message:",
+];
+/// Client notes that follow the user's words in those reminders.
+const QUEUED_USER_MESSAGE_SUFFIXES: [&str; 2] = [
+	"\n\nThis is how Claude Code surfaces messages",
+	"\n\nPlease address this message",
+];
 
 /// `classifier_context` keys forwarded to the classifier. Anything else the
 /// client sends (or will send in later protocol versions) is dropped.
@@ -1106,8 +1123,10 @@ pub fn desktop_context_shape(context: &Value, system_text: &str) -> String {
 
 /// Render the conversation to budgeted JSON lines. The opening message keeps
 /// its newest lines within half the budget (Claude Code puts the user's request
-/// after its reminders, so it is cut from the start); later turns keep the
-/// newest lines that fit, with a marker where lines were dropped.
+/// after its reminders, so it is cut from the start). Later turns reserve a
+/// quarter of the remaining budget for the newest tool results and half for
+/// the newest of the user's own text lines, then fill with the newest others.
+/// Original order is preserved and a marker stands wherever lines were dropped.
 pub fn render_transcript(messages: &Value) -> (Vec<String>, bool) {
 	let Some(messages) = messages.as_array() else {
 		return (Vec::new(), false);
@@ -1125,7 +1144,7 @@ pub fn render_transcript(messages: &Value) -> (Vec<String>, bool) {
 		.saturating_sub(OMISSION_MARKER.len() + 1);
 	let mut out = kept_opening;
 	out.push(OMISSION_MARKER.to_string());
-	out.extend(newest_lines_within(&later, budget_for_later));
+	out.extend(later_lines_within(&later, budget_for_later));
 	(out, true)
 }
 
@@ -1146,6 +1165,89 @@ fn newest_lines_within(lines: &[String], budget: usize) -> Vec<String> {
 	lines[lines.len() - kept..].to_vec()
 }
 
+/// Select later-turn lines within `budget`: first the newest tool results
+/// within a quarter of it (recent tool output is the evidence for injection
+/// checks, so long user lines must not crowd it out), then the newest user
+/// request lines within half of it (each reserved line is charged one omission
+/// marker, the most a kept line can add), then the newest remaining lines.
+/// Kept lines stay in their original order; a marker replaces each run of
+/// dropped lines (the run at the start is covered by the marker that follows
+/// the opening message).
+fn later_lines_within(lines: &[String], budget: usize) -> Vec<String> {
+	let mut keep = vec![false; lines.len()];
+	let mut used = 0usize;
+	reserve_newest(lines, &mut keep, &mut used, budget / 4, is_tool_result_line);
+	reserve_newest(
+		lines,
+		&mut keep,
+		&mut used,
+		budget / 2,
+		is_user_request_line,
+	);
+	for (index, line) in lines.iter().enumerate().rev() {
+		if keep[index] {
+			continue;
+		}
+		let cost = line.len() + 1;
+		if used + cost > budget {
+			break;
+		}
+		used += cost;
+		keep[index] = true;
+	}
+	let mut out = Vec::new();
+	let mut previous_kept = true;
+	for (index, line) in lines.iter().enumerate() {
+		if keep[index] {
+			if !previous_kept && !out.is_empty() {
+				out.push(OMISSION_MARKER.to_string());
+			}
+			out.push(line.clone());
+		}
+		previous_kept = keep[index];
+	}
+	out
+}
+
+/// Keep the newest `wanted` lines, each charged one omission marker, until the
+/// next one would take this pass past `share`.
+fn reserve_newest(
+	lines: &[String],
+	keep: &mut [bool],
+	used: &mut usize,
+	share: usize,
+	wanted: fn(&str) -> bool,
+) {
+	let marker_cost = OMISSION_MARKER.len() + 1;
+	let mut spent = 0usize;
+	for (index, line) in lines.iter().enumerate().rev() {
+		if !wanted(line) {
+			continue;
+		}
+		let cost = line.len() + 1 + marker_cost;
+		if spent + cost > share {
+			break;
+		}
+		spent += cost;
+		*used += cost;
+		keep[index] = true;
+	}
+}
+
+fn is_tool_result_line(line: &str) -> bool {
+	line.starts_with(r#"{"tool_result":"#)
+}
+
+/// A rendered `{"user": "..."}` text line: the user's own words. Client
+/// reminders render as `client_context` (see `text_lines`), tool results as
+/// `tool_result`, so neither matches.
+fn is_user_request_line(line: &str) -> bool {
+	let Ok(Value::Object(map)) = serde_json::from_str::<Value>(line) else {
+		return false;
+	};
+	map.len() == 1 && map.get("user").is_some_and(Value::is_string)
+}
+
 fn transcript_lines(message: &Value) -> Vec<String> {
 	let Some(role) = message.get("role").and_then(Value::as_str) else {
 		return Vec::new();
@@ -1154,29 +1256,107 @@ fn transcript_lines(message: &Value) -> Vec<String> {
 		return Vec::new();
 	}
 	match message.get("content") {
-		Some(Value::String(text)) => vec![prompt_json(&serde_json::json!({
-			role: clipped(text, TRANSCRIPT_LINE_CHAR_LIMIT)
-		}))],
+		Some(Value::String(text)) => text_lines(role, text),
 		Some(Value::Array(blocks)) => blocks
 			.iter()
-			.filter_map(|block| block_line(role, block))
+			.flat_map(|block| block_lines(role, block))
 			.collect(),
 		_ => Vec::new(),
 	}
 }
 
-fn block_line(role: &str, block: &Value) -> Option<String> {
-	let fields = block.as_object()?;
+/// Lines for one text segment. On a user turn, leading client-generated
+/// `<system-reminder>…</system-reminder>` sections (Claude Code / Desktop
+/// inject them into user turns) are rendered as `client_context`, never as
+/// `user`: they are not the user's own words and must not count as the
+/// user's request. Text after the last closed reminder stays `user`; an
+/// unclosed reminder makes the rest of the segment `client_context`. A
+/// reminder that relays a queued user message keeps the user's words as
+/// `user` (see `queued_user_message`).
+fn text_lines(role: &str, text: &str) -> Vec<String> {
+	if role != "user" {
+		return vec![role_line(role, text)];
+	}
+	let mut out = Vec::new();
+	let mut rest = text;
+	while rest.trim_start().starts_with(SYSTEM_REMINDER_OPEN) {
+		let trimmed = rest.trim_start();
+		match trimmed.find(SYSTEM_REMINDER_CLOSE) {
+			Some(end) => {
+				let body = &trimmed[SYSTEM_REMINDER_OPEN.len()..end];
+				let end = end + SYSTEM_REMINDER_CLOSE.len();
+				out.push(reminder_line(body, &trimmed[..end]));
+				rest = &trimmed[end..];
+			},
+			None => {
+				out.push(reminder_line(
+					&trimmed[SYSTEM_REMINDER_OPEN.len()..],
+					trimmed,
+				));
+				rest = "";
+			},
+		}
+	}
+	if out.is_empty() {
+		out.push(role_line(role, text));
+	} else if !rest.trim().is_empty() {
+		out.push(role_line(role, rest.trim()));
+	}
+	out
+}
+
+/// A queued user message stays the user's words; any other reminder is
+/// client context.
+fn reminder_line(body: &str, reminder: &str) -> String {
+	match queued_user_message(body) {
+		Some(words) => role_line("user", words),
+		None => role_line(CLIENT_CONTEXT_KEY, reminder),
+	}
+}
+
+/// The user's words in a reminder that relays a message typed mid-turn:
+/// the text after a known opening, up to the client's trailing note.
+fn queued_user_message(body: &str) -> Option<&str> {
+	let body = body.trim_start();
+	let words = QUEUED_USER_MESSAGE_PREFIXES
+		.iter()
+		.find_map(|prefix| body.strip_prefix(prefix))?;
+	let end = QUEUED_USER_MESSAGE_SUFFIXES
+		.iter()
+		.filter_map(|suffix| words.find(suffix))
+		.min()
+		.unwrap_or(words.len());
+	let words = words[..end].trim();
+	(!words.is_empty()).then_some(words)
+}
+
+/// One `{key: text}` line. A long `user` line keeps its head and its tail
+/// (the actual request often follows a long paste); other keys keep the head.
+fn role_line(key: &str, text: &str) -> String {
+	let text = if key == "user" {
+		clipped_middle(text, TRANSCRIPT_LINE_CHAR_LIMIT)
+	} else {
+		clipped(text, TRANSCRIPT_LINE_CHAR_LIMIT)
+	};
+	prompt_json(&serde_json::json!({ key: text }))
+}
+
+fn block_lines(role: &str, block: &Value) -> Vec<String> {
+	let Some(fields) = block.as_object() else {
+		return Vec::new();
+	};
+	if fields.get("type").and_then(Value::as_str) == Some("text") {
+		let text = fields
+			.get("text")
+			.and_then(Value::as_str)
+			.unwrap_or_default();
+		return text_lines(role, text);
+	}
+	block_line(fields).into_iter().collect()
+}
+
+fn block_line(fields: &serde_json::Map<String, Value>) -> Option<String> {
 	match fields.get("type").and_then(Value::as_str)? {
-		"text" => {
-			let text = fields
-				.get("text")
-				.and_then(Value::as_str)
-				.unwrap_or_default();
-			Some(prompt_json(&serde_json::json!({
-				role: clipped(text, TRANSCRIPT_LINE_CHAR_LIMIT)
-			})))
-		},
 		"tool_use" => Some(prompt_json(&serde_json::json!({
 			"assistant_tool_call": {
 				"name": fields.get("name").cloned().unwrap_or(Value::Null),
@@ -1202,6 +1382,28 @@ fn block_line(role: &str, block: &Value) -> Option<String> {
 		// part of what the user said or the agent did.
 		_ => None,
 	}
+}
+
+/// Keep `limit` bytes split between head and tail (on char boundaries), with
+/// the middle marker between them; unchanged when it already fits.
+pub fn clipped_middle(text: &str, limit: usize) -> String {
+	if text.len() <= limit {
+		return text.to_string();
+	}
+	let mut head_end = limit / 2;
+	while head_end > 0 && !text.is_char_boundary(head_end) {
+		head_end -= 1;
+	}
+	let mut tail_start = text.len() - (limit - head_end);
+	while tail_start < text.len() && !text.is_char_boundary(tail_start) {
+		tail_start += 1;
+	}
+	format!(
+		"{}{}{}",
+		&text[..head_end],
+		MIDDLE_TRUNCATION_MARKER,
+		&text[tail_start..]
+	)
 }
 
 fn clipped_input(input: &Value) -> Value {
