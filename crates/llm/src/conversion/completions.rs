@@ -45,8 +45,26 @@ pub(crate) fn google_error_type(error: &types::completions::typed::GoogleError) 
 pub(crate) fn parse_chat_completion_error(
 	bytes: &Bytes,
 ) -> Result<types::completions::typed::ChatCompletionErrorResponse, crate::AIError> {
-	serde_json::from_slice::<types::completions::typed::ChatCompletionErrorResponse>(bytes)
-		.map_err(logged_response_parsing(bytes))
+	serde_json::from_slice::<types::completions::typed::ChatCompletionErrorResponse>(bytes).or_else(
+		|e| {
+			// Bedrock OpenAIInvoke answers errors in its own `{"message": ...}` shape, not the
+			// OpenAI envelope; without this a plain upstream 400 surfaces as a gateway 502.
+			serde_json::from_slice::<types::bedrock::ConverseErrorResponse>(bytes)
+				.map(
+					|res| types::completions::typed::ChatCompletionErrorResponse {
+						event_id: None,
+						error: types::completions::typed::ChatCompletionError {
+							r#type: None,
+							message: res.message,
+							param: None,
+							code: None,
+							event_id: None,
+						},
+					},
+				)
+				.map_err(|_| logged_response_parsing(bytes)(e))
+		},
+	)
 }
 
 /// Translate a Google error response into an OpenAI Chat Completions error response.
