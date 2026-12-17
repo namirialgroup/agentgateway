@@ -507,12 +507,26 @@ fn eligible_trusted_root(dir: &str, cwd: Option<&str>, home: Option<&str>, platf
 	let Some(dir) = normalize_path(dir, cwd, home, platform) else {
 		return false;
 	};
-	if dir == "/" {
+	// Windows: folder names ignore case, and `/c` is a whole drive.
+	let fold = !matches!(platform, "macos" | "linux");
+	let dir = if fold { dir.to_ascii_lowercase() } else { dir };
+	if dir == "/" || (fold && dir.len() == 2) {
 		return false;
 	}
-	match home.and_then(|h| normalize_path(h, cwd, Some(h), platform)) {
-		Some(home) => dir != home && !home.starts_with(&format!("{dir}/")),
+	match home {
 		None => true,
+		// A home we cannot read is not provably narrower than the root.
+		Some(h) => match normalize_path(h, cwd, Some(h), platform) {
+			Some(home) => {
+				let home = if fold {
+					home.to_ascii_lowercase()
+				} else {
+					home
+				};
+				dir != home && !home.starts_with(&format!("{dir}/"))
+			},
+			None => false,
+		},
 	}
 }
 

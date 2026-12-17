@@ -809,10 +809,14 @@ pub fn windows_unsafe_component(c: &str) -> bool {
 		.unwrap_or(c)
 		.trim_end()
 		.to_ascii_uppercase();
-	let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-		|| (stem.len() == 4
-			&& (stem.starts_with("COM") || stem.starts_with("LPT"))
-			&& stem.as_bytes()[3].is_ascii_digit());
+	let device = matches!(
+		stem.as_str(),
+		"CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+	) || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+		&& matches!(
+			&stem[3..],
+			"0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+		));
 	device || c.ends_with(['.', ' ']) || c.contains([':', '<', '>', '"', '|', '?', '*'])
 }
 

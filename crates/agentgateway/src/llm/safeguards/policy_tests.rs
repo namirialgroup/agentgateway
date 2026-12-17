@@ -1962,3 +1962,50 @@ fn unknown_platform_paths_fail_closed() {
 		}
 	}
 }
+
+#[test]
+fn windows_fast_path_never_covers_home_or_a_drive() {
+	let read = |ctx: Value, p: &str| is_fast(&pre(&plan_with(ctx), "Read", json!({"file_path": p})));
+	let ctx = |platform: Option<&str>, home: &str, trusted: &str| {
+		let mut c = json!({
+			"live_cwd": trusted,
+			"home_dir": home,
+			"trusted_directories": [trusted]
+		});
+		if let Some(p) = platform {
+			c["platform"] = json!(p);
+		}
+		c
+	};
+	// Case variant of home, drive root, unreadable home: no auto-approval.
+	assert!(!read(
+		ctx(Some("windows"), "/c/Users/dan", "/c/users/dan"),
+		"/c/users/dan/AppData/x.db"
+	));
+	assert!(!read(
+		ctx(Some("windows"), "/c/Users/dan", "/C/Users"),
+		"/C/Users/dan/x.txt"
+	));
+	assert!(!read(
+		ctx(Some("windows"), "/c/Users/dan", "/d"),
+		"/d/x.txt"
+	));
+	assert!(!read(
+		ctx(None, r"C:\Users\dan", "/c/Users/dan"),
+		"/c/Users/dan/AppData/x.db"
+	));
+	// A project folder under home still fast-paths on Windows and macOS.
+	assert!(read(
+		ctx(Some("windows"), "/c/Users/dan", "/c/Users/dan/proj"),
+		"/c/Users/dan/proj/a.rs"
+	));
+	assert!(read(
+		ctx(Some("macos"), "/Users/dan", "/Users/dan/proj"),
+		"/Users/dan/proj/a.rs"
+	));
+	// macOS stays case-sensitive: a different spelling of home is another folder.
+	assert!(read(
+		ctx(Some("macos"), "/Users/dan", "/Users/Dan/proj"),
+		"/Users/Dan/proj/a.rs"
+	));
+}

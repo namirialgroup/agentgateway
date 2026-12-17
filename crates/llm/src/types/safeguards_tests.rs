@@ -877,6 +877,16 @@ fn windows_desktop_mounts_fail_closed() {
 }
 
 #[test]
+fn windows_device_names_include_console_and_superscript_ports() {
+	for c in ["CONIN$", "conout$.txt", "COM¹", "LPT³.log", "COM0"] {
+		assert!(windows_unsafe_component(c), "{c}");
+	}
+	for c in ["CONINx", "COM10", "LPT", "console.txt"] {
+		assert!(!windows_unsafe_component(c), "{c}");
+	}
+}
+
+#[test]
 fn client_platform_is_bounded() {
 	assert_eq!(client_platform(&json!({"platform": "windows"})), "windows");
 	assert_eq!(client_platform(&json!({"platform": "macos"})), "macos");
