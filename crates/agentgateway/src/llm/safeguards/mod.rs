@@ -932,6 +932,17 @@ pub async fn evaluate(
 				},
 				pending,
 			);
+			// Mandatory denials ran on the full input; a state too large to send
+			// whole is never classified in clipped form.
+			if !policy::state_fits(&state) {
+				verdicts.insert(
+					id.clone(),
+					Verdict::Unavailable {
+						reason: UnavailableReason::InputTooLong,
+					},
+				);
+				continue;
+			}
 			let questions = policy::questions();
 			let classifier = classifier.clone();
 			let limiter = limiter.clone();

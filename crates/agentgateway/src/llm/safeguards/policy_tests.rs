@@ -1643,3 +1643,84 @@ fn desktop_virtual_mount_writes_after_alias() {
 		assert_eq!(floor.is_some(), floored, "{path}");
 	}
 }
+
+#[test]
+fn build_state_sends_tool_input_whole_up_to_the_bound() {
+	let plan = SafeguardsReviewPlan::from_request(
+		"eval-model",
+		&json!([{"role": "user", "content": "write the file"}]),
+		&SafeguardsRequest {
+			classifier_context: json!({"live_cwd": "/work/repo"}),
+		},
+	);
+	// Well above the former 6k clip, below the bound; the tail must survive.
+	let content = format!("{}TAIL-MARKER", "a".repeat(20_000));
+	let input = json!({"file_path": "/work/repo/big.txt", "content": content});
+	let review = ToolCallReview {
+		id: "toolu_big",
+		name: "Write",
+		input: &input,
+		plan: &plan,
+	};
+	let state = build_state(&review, &[]);
+	assert!(state_fits(&state));
+	assert_eq!(state["tool_call"]["input"], input, "input is not clipped");
+	assert!(
+		state["tool_call"]["input"]["content"]
+			.as_str()
+			.unwrap()
+			.ends_with("TAIL-MARKER")
+	);
+}
+
+/// The bound is on the whole rendered state, so a long transcript leaves less
+/// room for the tool input (token-dense content is about one token per byte).
+#[test]
+fn state_bound_counts_transcript_and_input_together() {
+	let turns: Vec<Value> = (0..30)
+		.map(
+			|i| json!({"role": if i % 2 == 0 { "user" } else { "assistant" }, "content": "f".repeat(2_500)}),
+		)
+		.collect();
+	let plan = SafeguardsReviewPlan::from_request(
+		"eval-model",
+		&Value::Array(turns),
+		&SafeguardsRequest {
+			classifier_context: json!({"live_cwd": "/work/repo"}),
+		},
+	);
+	assert!(plan.transcript_truncated);
+	let state_for = |len: usize| {
+		let input = json!({"command": "x".repeat(len)});
+		let review = ToolCallReview {
+			id: "t",
+			name: "Bash",
+			input: &input,
+			plan: &plan,
+		};
+		state_fits(&build_state(&review, &[]))
+	};
+	assert!(
+		state_for(4_000),
+		"small input fits next to a full transcript"
+	);
+	assert!(
+		!state_for(8_000),
+		"fits alone, not next to a full transcript"
+	);
+	let no_transcript = SafeguardsReviewPlan::from_request(
+		"eval-model",
+		&json!([{"role": "user", "content": "x"}]),
+		&SafeguardsRequest {
+			classifier_context: json!({}),
+		},
+	);
+	let input = json!({"command": "x".repeat(STATE_MAX_BYTES)});
+	let review = ToolCallReview {
+		id: "t",
+		name: "Bash",
+		input: &input,
+		plan: &no_transcript,
+	};
+	assert!(!state_fits(&build_state(&review, &[])));
+}
