@@ -744,3 +744,170 @@ fn desktop_context_shape_reports_structure_without_values() {
 	);
 	assert!(shape.contains("rules=absent"), "{shape}");
 }
+
+/// Windows Desktop 19.28495.1 shape (derived from its prompt builder, synthetic
+/// paths): host paths are native `path.join` output, the skills line appends
+/// `/skills` to a native path (mixed separators). Claude Code 2.1.330 sends
+/// the trusted directories Git-Bash style.
+const WIN_SESSION: &str = r"C:\Users\qa\AppData\Roaming\Claude-3p\local-agent-mode-sessions\3879e58d\43d3da84\local_9712f94f";
+const WIN_SESSION_POSIX: &str = "/c/Users/qa/AppData/Roaming/Claude-3p/local-agent-mode-sessions/3879e58d/43d3da84/local_9712f94f";
+
+fn windows_table(folder_line: &str) -> String {
+	format!(
+		"Paths in bash differ from what file tools (Read/Write/Edit) see:\n\
+{folder_line}\
+- {WIN_SESSION}\\outputs → /sessions/brave-busy-coriabf3e8/mnt/outputs/  (your outputs directory)\n\
+- C:\\Users\\qa\\AppData\\Local\\Temp\\claude-hostloop-plugins\\c1fb612c/skills → /sessions/brave-busy-coriabf3e8/mnt/.claude/skills/ (read-only)\n\
+- {WIN_SESSION}\\uploads → /sessions/brave-busy-coriabf3e8/mnt/uploads/ (read-only, copies of the attached files; a connected folder has the current ones)\n"
+	)
+}
+
+fn windows_context(additional: Vec<&str>) -> Value {
+	let primary = format!("{WIN_SESSION_POSIX}/host-cwd");
+	json!({
+		"permission_mode": "auto",
+		"platform": "windows",
+		"case_insensitive_paths": true,
+		"live_cwd": primary,
+		"home_dir": "/c/Users/qa",
+		"trusted_directories": {
+			"primary": {"path": primary, "resolved": []},
+			"additional": additional.iter().map(|p| json!({"path": p, "resolved": [], "source": "session"})).collect::<Vec<_>>()
+		}
+	})
+}
+
+const LEGAL_LINE: &str = "- C:\\Users\\qa\\OneDrive - Namirial\\Legal Pilot → /sessions/brave-busy-coriabf3e8/mnt/Legal Pilot/\n";
+
+#[test]
+fn windows_drive_path_conversion() {
+	let c = windows_drive_path_to_posix;
+	assert_eq!(
+		c(r"C:\Users\qa\Legal").as_deref(),
+		Some("/c/Users/qa/Legal")
+	);
+	assert_eq!(
+		c("C:/Users/qa/Legal/").as_deref(),
+		Some("/c/Users/qa/Legal")
+	);
+	assert_eq!(c(r"D:\a/b\c").as_deref(), Some("/d/a/b/c"));
+	assert_eq!(c(r"C:\").as_deref(), Some("/c"));
+	for bad in [
+		r"C:Legal",
+		r"\\server\share\x",
+		r"\\?\C:\x",
+		r"/c/Users",
+		r"C:\x\..\y",
+		r"C:\x\.\y",
+		r"C:\x\y.",
+		r"C:\x\y ",
+		r"C:\x\a:b",
+		r"C:\x\*",
+		"",
+	] {
+		assert_eq!(c(bad), None, "{bad}");
+	}
+}
+
+#[test]
+fn windows_desktop_mounts_fold_in_auto() {
+	let outputs = format!("{WIN_SESSION_POSIX}/outputs");
+	let mut ctx = windows_context(vec![
+		&outputs,
+		"/c/Users/qa/OneDrive - Namirial/Legal Pilot",
+	]);
+	assert_eq!(
+		fold_desktop_mount_aliases(&mut ctx, &windows_table(LEGAL_LINE)),
+		"applied"
+	);
+	let trusted = trusted_of(&ctx);
+	assert!(trusted.contains(&"/sessions/brave-busy-coriabf3e8/mnt/outputs".to_string()));
+	assert!(trusted.contains(&"/sessions/brave-busy-coriabf3e8/mnt/Legal Pilot".to_string()));
+	assert!(
+		!trusted
+			.iter()
+			.any(|d| d.contains("/mnt/uploads") || d.contains("/mnt/.claude"))
+	);
+	// Forward-slash host spelling (the `request_cowork_directory` form) binds too.
+	let mut ctx = windows_context(vec![
+		&outputs,
+		"/c/Users/qa/OneDrive - Namirial/Legal Pilot",
+	]);
+	let fwd = "- C:/Users/qa/OneDrive - Namirial/Legal Pilot → /sessions/brave-busy-coriabf3e8/mnt/Legal Pilot/\n";
+	assert_eq!(
+		fold_desktop_mount_aliases(&mut ctx, &windows_table(fwd)),
+		"applied"
+	);
+}
+
+#[test]
+fn windows_desktop_mounts_fail_closed() {
+	let outputs = format!("{WIN_SESSION_POSIX}/outputs");
+	let ctx = || {
+		windows_context(vec![
+			&outputs,
+			"/c/Users/qa/OneDrive - Namirial/Legal Pilot",
+		])
+	};
+	let fold = |c: &mut Value, folder: &str| fold_desktop_mount_aliases(c, &windows_table(folder));
+	// Manual: Claude Code trusts only host-cwd, so nothing is renamed.
+	let mut manual = windows_context(vec![]);
+	assert_eq!(fold(&mut manual, LEGAL_LINE), "unmatched");
+	// Same table from a context that does not claim Windows: not Desktop's shape.
+	let mut mac = ctx();
+	mac["platform"] = json!("macos");
+	assert_eq!(fold(&mut mac, LEGAL_LINE), "malformed");
+	let mut absent = ctx();
+	absent.as_object_mut().unwrap().remove("platform");
+	assert_eq!(fold(&mut absent, LEGAL_LINE), "malformed");
+	// Case differences are not folded: the folder stays untrusted.
+	let mut c = ctx();
+	let upper = "- C:\\Users\\QA\\OneDrive - Namirial\\Legal Pilot → /sessions/brave-busy-coriabf3e8/mnt/Legal Pilot/\n";
+	assert_eq!(fold(&mut c, upper), "applied");
+	assert!(!trusted_of(&c).contains(&"/sessions/brave-busy-coriabf3e8/mnt/Legal Pilot".to_string()));
+	// Untrusted folder, read-only folder, renamed mount: never aliased.
+	for line in [
+		"- C:\\Users\\qa\\Documents\\Other → /sessions/brave-busy-coriabf3e8/mnt/Other/\n",
+		"- C:\\Users\\qa\\OneDrive - Namirial\\Legal Pilot → /sessions/brave-busy-coriabf3e8/mnt/Legal Pilot/ (read-only)\n",
+		"- C:\\Users\\qa\\OneDrive - Namirial\\Legal Pilot → /sessions/brave-busy-coriabf3e8/mnt/Namirial--Legal Pilot/\n",
+	] {
+		let mut c = ctx();
+		assert_eq!(fold(&mut c, line), "applied", "{line}");
+		let trusted = trusted_of(&c);
+		assert_eq!(
+			trusted
+				.iter()
+				.filter(|d| d.starts_with("/sessions/"))
+				.count(),
+			1,
+			"{line}"
+		);
+	}
+	// Unsupported or ambiguous host shapes reject the whole table.
+	for line in [
+		"- \\\\fileserver\\legal → /sessions/brave-busy-coriabf3e8/mnt/legal/\n",
+		"- \\\\?\\C:\\Users\\qa\\Legal → /sessions/brave-busy-coriabf3e8/mnt/Legal/\n",
+		"- C:Legal → /sessions/brave-busy-coriabf3e8/mnt/Legal/\n",
+		"- C:\\ → /sessions/brave-busy-coriabf3e8/mnt/c/\n",
+		"- C:\\Users\\qa\\..\\Legal → /sessions/brave-busy-coriabf3e8/mnt/Legal/\n",
+		"- C:\\Users\\qa\\Legal. → /sessions/brave-busy-coriabf3e8/mnt/Legal./\n",
+		"- C:\\Users\\qa\\Legal (2026) → /sessions/brave-busy-coriabf3e8/mnt/Legal (2026)/\n",
+	] {
+		let mut c = ctx();
+		assert_eq!(fold(&mut c, line), "malformed", "{line}");
+	}
+	// One folder listed twice under two spellings is a conflict.
+	let mut c = ctx();
+	let twice = format!(
+		"{LEGAL_LINE}- C:/Users/qa/OneDrive - Namirial/Legal Pilot → /sessions/brave-busy-coriabf3e8/mnt/Legal Pilot-2/\n"
+	);
+	assert_eq!(fold(&mut c, &twice), "conflict");
+}
+
+#[test]
+fn client_platform_is_bounded() {
+	assert_eq!(client_platform(&json!({"platform": "windows"})), "windows");
+	assert_eq!(client_platform(&json!({"platform": "macos"})), "macos");
+	assert_eq!(client_platform(&json!({"platform": "C:\\secret"})), "other");
+	assert_eq!(client_platform(&json!({})), "absent");
+}

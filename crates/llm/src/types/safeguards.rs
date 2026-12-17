@@ -684,9 +684,15 @@ impl SafeguardsReviewPlan {
 ///   path is exactly a trusted directory and its folder is that directory's
 ///   basename; read-only, nested, hidden or unknown-annotation mounts never are.
 ///
+/// On Windows (context `platform` = "windows") Desktop lists native host paths
+/// (`C:\\Users\\…`) while Claude Code reports trusted directories Git-Bash
+/// style (`/c/Users/…`); host paths are converted to that form before the
+/// exact comparison (see `windows_drive_path_to_posix`).
+///
 /// Conversation content is never read. Returns a static label for diagnostics.
 pub fn fold_desktop_mount_aliases(context: &mut Value, system_text: &str) -> &'static str {
-	let mounts = match desktop_mount_table(system_text) {
+	let windows = client_platform(context) == "windows";
+	let mounts = match desktop_mount_table(system_text, windows) {
 		Ok(mounts) if mounts.is_empty() => return "absent",
 		Ok(mounts) => mounts,
 		Err(label) => return label,
@@ -756,6 +762,40 @@ pub fn fold_desktop_mount_aliases(context: &mut Value, system_text: &str) -> &'s
 	"applied"
 }
 
+/// Bounded client platform from Claude Code's classifier context, for
+/// telemetry and platform-aware path handling. Never echoes client text.
+pub fn client_platform(context: &Value) -> &'static str {
+	match context.get("platform").and_then(Value::as_str) {
+		Some("windows") => "windows",
+		Some("macos") => "macos",
+		Some("linux") => "linux",
+		Some("wsl") => "wsl",
+		Some(_) => "other",
+		None => "absent",
+	}
+}
+
+/// Claude Code on Windows reports paths Git-Bash style: `C:\\a\\b` becomes
+/// `/c/a/b` (drive letter lowercased, `\\` to `/`). Converts a drive-absolute
+/// Windows path to that form so it compares exactly with the trusted
+/// directories the client sends. `None` for anything else, and for components
+/// Windows would silently rewrite or that hide traversal (`.`, `..`, trailing
+/// dot or space) or that carry reserved characters (`:` streams, wildcards):
+/// callers fail closed on `None`.
+pub fn windows_drive_path_to_posix(path: &str) -> Option<String> {
+	let b = path.as_bytes();
+	if b.len() < 3 || !b[0].is_ascii_alphabetic() || b[1] != b':' || !matches!(b[2], b'\\' | b'/') {
+		return None;
+	}
+	let rest = path[3..].replace('\\', "/");
+	let ok = rest
+		.split('/')
+		.filter(|c| !c.is_empty())
+		.all(|c| !c.ends_with(['.', ' ']) && !c.contains([':', '<', '>', '"', '|', '?', '*']));
+	let drive = (b[0] as char).to_ascii_lowercase();
+	ok.then(|| format!("/{drive}/{rest}").trim_end_matches('/').to_string())
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum MountKind {
 	/// `outputs`, annotated "(your outputs directory)".
@@ -793,7 +833,7 @@ fn mount_like(line: &str) -> Option<(&str, &str)> {
 /// `MAX_DESKTOP_MOUNTS` lines, a malformed line, two session names or a host
 /// or virtual path listed twice rejects the whole table (`malformed`,
 /// `ambiguous`, `conflict`).
-fn desktop_mount_table(text: &str) -> Result<Vec<Mount>, &'static str> {
+fn desktop_mount_table(text: &str, windows: bool) -> Result<Vec<Mount>, &'static str> {
 	let lines: Vec<&str> = text.lines().collect();
 	let headers: Vec<usize> = (0..lines.len())
 		.filter(|&i| lines[i].starts_with(DESKTOP_MOUNT_HEADER))
@@ -823,7 +863,17 @@ fn desktop_mount_table(text: &str) -> Result<Vec<Mount>, &'static str> {
 			// A listed entry that is not a VM mount is not Desktop's table.
 			return Err("malformed");
 		};
-		let host = host.trim().trim_end_matches('/');
+		let host = host.trim();
+		// Windows Desktop lists drive-absolute host paths; anything else
+		// Windows-shaped (UNC, device, drive root) is not a mount we can bind.
+		let host = match (windows, host.starts_with('/')) {
+			(true, false) => match windows_drive_path_to_posix(host) {
+				Some(h) if h.len() > 2 => h,
+				_ => return Err("malformed"),
+			},
+			_ => host.trim_end_matches('/').to_string(),
+		};
+		let host = host.as_str();
 		// The annotation is a trailing `(...)`; folder names may contain spaces.
 		let (virt, annotation) = match right.rfind('(') {
 			Some(at) if right.ends_with(')') => (right[..at].trim_end(), &right[at..]),
@@ -899,7 +949,8 @@ fn collect_trusted_entry(entry: &Value, out: &mut Vec<String>) {
 /// emits a path, a rule string or any other value. Decisions are unaffected.
 // shortcut: temporary diagnostic, remove once the Manual-mode context is known.
 pub fn desktop_context_shape(context: &Value, system_text: &str) -> String {
-	let mounts = desktop_mount_table(system_text).unwrap_or_default();
+	let mounts =
+		desktop_mount_table(system_text, client_platform(context) == "windows").unwrap_or_default();
 	let norm = |s: &str| s.replace("//", "/").trim_end_matches('/').to_string();
 	let names = |s: &str| -> Vec<&'static str> {
 		let s = norm(s);

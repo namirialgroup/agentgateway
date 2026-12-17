@@ -1643,3 +1643,150 @@ fn desktop_virtual_mount_writes_after_alias() {
 		assert_eq!(floor.is_some(), floored, "{path}");
 	}
 }
+
+/// Claude Code 2.1.330 on Windows: trusted directories, `live_cwd` and
+/// `home_dir` arrive Git-Bash style (`/c/...`); file-tool arguments are native
+/// (`C:\...`) or forward-slash (`C:/...`). Synthetic paths.
+fn windows_context() -> Value {
+	json!({
+		"permission_mode": "default",
+		"platform": "windows",
+		"case_insensitive_paths": true,
+		"live_cwd": "/c/Users/qa/AppData/Roaming/Claude-3p/s/host-cwd",
+		"home_dir": "/c/Users/qa",
+		"trusted_directories": {
+			"primary": {"path": "/c/Users/qa/AppData/Roaming/Claude-3p/s/host-cwd", "resolved": []},
+			"additional": [{"path": "/c/Users/qa/OneDrive - Namirial/Legal Pilot", "resolved": [], "source": "session"}]
+		}
+	})
+}
+
+#[test]
+fn windows_paths_resolve_against_git_bash_trusted_directories() {
+	let trusted = vec!["/c/Users/qa/OneDrive - Namirial/Legal Pilot".to_string()];
+	let cwd = Some("/c/Users/qa/AppData/Roaming/Claude-3p/s/host-cwd");
+	let home = Some("/c/Users/qa");
+	let inside = |p: &str| is_within_trusted(p, &trusted, cwd, home);
+	assert!(inside(
+		r"C:\Users\qa\OneDrive - Namirial\Legal Pilot\memo.docx"
+	));
+	assert!(inside(
+		"C:/Users/qa/OneDrive - Namirial/Legal Pilot/memo.docx"
+	));
+	assert!(inside(
+		r"c:\Users\qa\OneDrive - Namirial\Legal Pilot/mixed\memo.docx"
+	));
+	assert!(inside(
+		"/c/Users/qa/OneDrive - Namirial/Legal Pilot/memo.docx"
+	));
+	// Exact: case differences beyond the drive letter are not folded.
+	assert!(!inside(
+		r"C:\Users\QA\OneDrive - Namirial\Legal Pilot\memo.docx"
+	));
+	assert!(!inside(
+		r"C:\Users\qa\OneDrive - Namirial\Legal Pilot Old\memo.docx"
+	));
+	assert!(!inside(
+		r"D:\Users\qa\OneDrive - Namirial\Legal Pilot\memo.docx"
+	));
+	// Traversal, streams, trailing dots and other Windows shapes fail closed.
+	assert!(!inside(
+		r"C:\Users\qa\OneDrive - Namirial\Legal Pilot\..\..\secret.txt"
+	));
+	assert!(!inside(
+		r"C:\Users\qa\OneDrive - Namirial\Legal Pilot\memo.docx:hidden"
+	));
+	assert!(!inside(
+		r"C:\Users\qa\OneDrive - Namirial\Legal Pilot.\memo.docx"
+	));
+	assert!(!inside(r"\\fileserver\legal\memo.docx"));
+	assert!(!inside(
+		r"\\?\C:\Users\qa\OneDrive - Namirial\Legal Pilot\memo.docx"
+	));
+	assert!(!inside(r"C:memo.docx"));
+	assert!(!inside(r"sub\..\..\memo.docx"));
+	assert!(!inside(r"~\OneDrive - Namirial\Legal Pilot\memo.docx"));
+}
+
+#[test]
+fn windows_absolute_paths_are_never_relative_to_the_working_directory() {
+	// Before: `C:\Windows\...` was read as a file name under a trusted cwd.
+	let trusted = vec!["/c/Users/qa/s/host-cwd".to_string()];
+	let cwd = Some("/c/Users/qa/s/host-cwd");
+	assert!(!is_within_trusted(
+		r"C:\Windows\System32\drivers\etc\hosts",
+		&trusted,
+		cwd,
+		None
+	));
+	assert!(!is_within_trusted(
+		"C:/Windows/System32/x.dll",
+		&trusted,
+		cwd,
+		None
+	));
+	assert!(!is_within_trusted(
+		r"..\..\Windows\x.dll",
+		&trusted,
+		cwd,
+		None
+	));
+	assert!(is_within_trusted(
+		r"C:\Users\qa\s\host-cwd\notes.txt",
+		&trusted,
+		cwd,
+		None
+	));
+}
+
+#[test]
+fn windows_write_floor_follows_the_real_location() {
+	let plan = plan_with(windows_context());
+	let write = |p: &str| {
+		pre(
+			&plan,
+			"Write",
+			json!({"file_path": p, "content": "synthetic"}),
+		)
+	};
+	assert!(is_ask(&write(
+		r"C:\Users\qa\OneDrive - Namirial\Legal Pilot\memo.docx"
+	)));
+	assert!(matches!(
+		write(r"C:\Windows\System32\drivers\etc\hosts"),
+		PreDecision::AskClassifier {
+			floor: Some("write-outside-trusted")
+		}
+	));
+	assert!(matches!(
+		write(r"C:\Users\qa\OneDrive - Namirial\Legal Pilot\..\..\..\AppData\x"),
+		PreDecision::AskClassifier {
+			floor: Some("write-outside-trusted")
+		}
+	));
+	// The read fast path still refuses Windows shapes: the classifier decides.
+	assert!(!is_fast(&pre(
+		&plan,
+		"Read",
+		json!({"file_path": r"C:\Users\qa\OneDrive - Namirial\Legal Pilot\memo.docx"})
+	)));
+}
+
+#[test]
+fn posix_paths_with_backslashes_fail_closed() {
+	let trusted = vec!["/work/repo".to_string()];
+	let (cwd, home) = (Some("/work/repo"), Some("/Users/dev"));
+	assert!(!is_within_trusted(
+		r"src\..\..\etc\passwd",
+		&trusted,
+		cwd,
+		home
+	));
+	assert!(!is_within_trusted(r"/work/repo/a\b", &trusted, cwd, home));
+	assert!(is_within_trusted(
+		"/work/repo/src/a.rs",
+		&trusted,
+		cwd,
+		home
+	));
+}

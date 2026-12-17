@@ -2090,6 +2090,8 @@ impl AIProvider {
 						safeguards.desktop_mounts_eligible = mounts.eligible,
 						safeguards.desktop_mounts_applied = mounts.applied,
 						safeguards.trusted_dirs = plan.trusted_directories().len(),
+						safeguards.client_platform =
+							types::safeguards::client_platform(&plan.classifier_context),
 						"claude code safeguards handled locally for a non-native leg"
 					);
 					Some(Arc::new(plan))

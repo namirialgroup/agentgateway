@@ -779,10 +779,16 @@ pub fn is_within_trusted(
 }
 
 fn normalize_path(path: &str, cwd: Option<&str>, home: Option<&str>) -> Option<String> {
+	let drive =
+		path.len() >= 2 && path.as_bytes()[0].is_ascii_alphabetic() && path.as_bytes()[1] == b':';
 	let expanded: String = if let Some(rest) = path.strip_prefix("~") {
 		format!("{}{}", home?, rest)
 	} else if path.starts_with('/') {
 		path.to_string()
+	} else if drive {
+		// Windows drive path, in the `/c/...` form Claude Code reports trusted
+		// directories in. Never a file name relative to the working directory.
+		agent_llm::types::safeguards::windows_drive_path_to_posix(path)?
 	} else {
 		let cwd = cwd?;
 		if !cwd.starts_with('/') {
@@ -790,6 +796,11 @@ fn normalize_path(path: &str, cwd: Option<&str>, home: Option<&str>) -> Option<S
 		}
 		format!("{}/{}", cwd.trim_end_matches('/'), path)
 	};
+	// Any other backslash is a Windows separator (or hidden traversal) we do
+	// not resolve: unknown shape, so "outside".
+	if expanded.contains('\\') {
+		return None;
+	}
 	let mut parts: Vec<&str> = Vec::new();
 	for component in expanded.split('/') {
 		match component {
