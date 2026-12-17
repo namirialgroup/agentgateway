@@ -38,6 +38,22 @@ pub const TRANSCRIPT_LINE_CHAR_LIMIT: usize = 2_000;
 pub const TOOL_RESULT_CHAR_LIMIT: usize = 500;
 const TRUNCATION_MARKER: &str = " [truncated]";
 const OMISSION_MARKER: &str = r#"{"meta":"earlier turns omitted"}"#;
+/// Transcript key for client-injected context on user turns (see `text_lines`).
+pub const CLIENT_CONTEXT_KEY: &str = "client_context";
+const SYSTEM_REMINDER_OPEN: &str = "<system-reminder>";
+const SYSTEM_REMINDER_CLOSE: &str = "</system-reminder>";
+/// Openings of reminders that carry words the user typed mid-turn (Claude
+/// Code / Desktop queued messages). The first is the current form (2.1.34x);
+/// the second is the older one.
+const QUEUED_USER_MESSAGE_PREFIXES: [&str; 2] = [
+	"The user sent a new message while you were working:",
+	"The user sent the following message:",
+];
+/// Client notes that follow the user's words in those reminders.
+const QUEUED_USER_MESSAGE_SUFFIXES: [&str; 2] = [
+	"\n\nThis is how Claude Code surfaces messages",
+	"\n\nPlease address this message",
+];
 
 /// `classifier_context` keys forwarded to the classifier. Anything else the
 /// client sends (or will send in later protocol versions) is dropped.
@@ -1154,29 +1170,102 @@ fn transcript_lines(message: &Value) -> Vec<String> {
 		return Vec::new();
 	}
 	match message.get("content") {
-		Some(Value::String(text)) => vec![prompt_json(&serde_json::json!({
-			role: clipped(text, TRANSCRIPT_LINE_CHAR_LIMIT)
-		}))],
+		Some(Value::String(text)) => text_lines(role, text),
 		Some(Value::Array(blocks)) => blocks
 			.iter()
-			.filter_map(|block| block_line(role, block))
+			.flat_map(|block| block_lines(role, block))
 			.collect(),
 		_ => Vec::new(),
 	}
 }
 
-fn block_line(role: &str, block: &Value) -> Option<String> {
-	let fields = block.as_object()?;
+/// Lines for one text segment. On a user turn, leading client-generated
+/// `<system-reminder>…</system-reminder>` sections (Claude Code / Desktop
+/// inject them into user turns) are rendered as `client_context`, never as
+/// `user`: they are not the user's own words and must not count as the
+/// user's request. Text after the last closed reminder stays `user`; an
+/// unclosed reminder makes the rest of the segment `client_context`. A
+/// reminder that relays a queued user message keeps the user's words as
+/// `user` (see `queued_user_message`).
+fn text_lines(role: &str, text: &str) -> Vec<String> {
+	if role != "user" {
+		return vec![role_line(role, text)];
+	}
+	let mut out = Vec::new();
+	let mut rest = text;
+	while rest.trim_start().starts_with(SYSTEM_REMINDER_OPEN) {
+		let trimmed = rest.trim_start();
+		match trimmed.find(SYSTEM_REMINDER_CLOSE) {
+			Some(end) => {
+				let body = &trimmed[SYSTEM_REMINDER_OPEN.len()..end];
+				let end = end + SYSTEM_REMINDER_CLOSE.len();
+				out.push(reminder_line(body, &trimmed[..end]));
+				rest = &trimmed[end..];
+			},
+			None => {
+				out.push(reminder_line(
+					&trimmed[SYSTEM_REMINDER_OPEN.len()..],
+					trimmed,
+				));
+				rest = "";
+			},
+		}
+	}
+	if out.is_empty() {
+		out.push(role_line(role, text));
+	} else if !rest.trim().is_empty() {
+		out.push(role_line(role, rest.trim()));
+	}
+	out
+}
+
+/// A queued user message stays the user's words; any other reminder is
+/// client context.
+fn reminder_line(body: &str, reminder: &str) -> String {
+	match queued_user_message(body) {
+		Some(words) => role_line("user", words),
+		None => role_line(CLIENT_CONTEXT_KEY, reminder),
+	}
+}
+
+/// The user's words in a reminder that relays a message typed mid-turn:
+/// the text after a known opening, up to the client's trailing note.
+fn queued_user_message(body: &str) -> Option<&str> {
+	let body = body.trim_start();
+	let words = QUEUED_USER_MESSAGE_PREFIXES
+		.iter()
+		.find_map(|prefix| body.strip_prefix(prefix))?;
+	let end = QUEUED_USER_MESSAGE_SUFFIXES
+		.iter()
+		.filter_map(|suffix| words.find(suffix))
+		.min()
+		.unwrap_or(words.len());
+	let words = words[..end].trim();
+	(!words.is_empty()).then_some(words)
+}
+
+fn role_line(key: &str, text: &str) -> String {
+	prompt_json(&serde_json::json!({
+		key: clipped(text, TRANSCRIPT_LINE_CHAR_LIMIT)
+	}))
+}
+
+fn block_lines(role: &str, block: &Value) -> Vec<String> {
+	let Some(fields) = block.as_object() else {
+		return Vec::new();
+	};
+	if fields.get("type").and_then(Value::as_str) == Some("text") {
+		let text = fields
+			.get("text")
+			.and_then(Value::as_str)
+			.unwrap_or_default();
+		return text_lines(role, text);
+	}
+	block_line(fields).into_iter().collect()
+}
+
+fn block_line(fields: &serde_json::Map<String, Value>) -> Option<String> {
 	match fields.get("type").and_then(Value::as_str)? {
-		"text" => {
-			let text = fields
-				.get("text")
-				.and_then(Value::as_str)
-				.unwrap_or_default();
-			Some(prompt_json(&serde_json::json!({
-				role: clipped(text, TRANSCRIPT_LINE_CHAR_LIMIT)
-			})))
-		},
 		"tool_use" => Some(prompt_json(&serde_json::json!({
 			"assistant_tool_call": {
 				"name": fields.get("name").cloned().unwrap_or(Value::Null),
